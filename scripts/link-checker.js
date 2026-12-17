@@ -1,7 +1,7 @@
 import { waitFormDialog } from './dialogs.js';
+import { findCompendiumReferences, isPotentialCompendiumUuid, normalizeReferenceUuid } from './compendium-references.js';
 import {
   collectionValues,
-  deepClone,
   documentIdOf,
   ensurePackWritable,
   error,
@@ -18,25 +18,8 @@ import {
   warn
 } from './utils.js';
 
-const INLINE_UUID_PATTERN = /@UUID\[([^\]]+)\](\{[^}]*\})?/g;
-const INLINE_COMPENDIUM_PATTERN = /@Compendium\[([^\]]+)\](\{[^}]*\})?/g;
-const DIRECT_UUID_PATTERN = /\bCompendium\.[^\s\]\[\{\}<>"']+/g;
-const TRAILING_REFERENCE_PUNCTUATION = /[.,;:!?)}\]]+$/;
+export { isPotentialCompendiumUuid, normalizeReferenceUuid } from './compendium-references.js';
 
-function escapeRegExp(value) {
-  return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function stripTrailingReferencePunctuation(value) {
-  return String(value ?? "").replace(TRAILING_REFERENCE_PUNCTUATION, "");
-}
-
-function getPackIdFromLegacyCompendiumUuid(value) {
-  const parts = String(value ?? "").split(".");
-  if (parts.length < 3) return null;
-  const packId = `${parts[0]}.${parts[1]}`;
-  return game.packs?.get?.(packId) ? packId : null;
-}
 
 function getPackDocumentName(pack) {
   return pack?.documentName ?? pack?.metadata?.type ?? "Document";
@@ -174,44 +157,6 @@ function getWorldItemContexts(document, source, documentName) {
     .filter(context => context.itemSource && context.itemId);
 }
 
-export function normalizeReferenceUuid(value, { legacyCompendium = false } = {}) {
-  let text = String(value ?? "").trim();
-  if (!text) return "";
-
-  const uuidMatch = text.match(/^@UUID\[([^\]]+)\]/);
-  if (uuidMatch) text = uuidMatch[1].trim();
-
-  const compendiumMatch = text.match(/^@Compendium\[([^\]]+)\]/);
-  if (compendiumMatch) {
-    text = compendiumMatch[1].trim();
-    legacyCompendium = true;
-  }
-
-  text = stripTrailingReferencePunctuation(text);
-
-  if (legacyCompendium && !text.startsWith("Compendium.")) return `Compendium.${text}`;
-  if (!text.startsWith("Compendium.") && getPackIdFromLegacyCompendiumUuid(text)) return `Compendium.${text}`;
-  return text;
-}
-
-export function isPotentialCompendiumUuid(value) {
-  const uuid = normalizeReferenceUuid(value);
-  return uuid.startsWith("Compendium.") && uuid.split(".").length >= 4;
-}
-
-function normalizeReplacementUuid(value) {
-  const uuid = normalizeReferenceUuid(value);
-  return isPotentialCompendiumUuid(uuid) ? uuid : "";
-}
-
-function getLabelFromInlineSuffix(labelSuffix) {
-  if (!labelSuffix) return "";
-  return labelSuffix.replace(/^\{|\}$/g, "");
-}
-
-function rangesOverlap(aStart, aEnd, bStart, bEnd) {
-  return aStart < bEnd && bStart < aEnd;
-}
 
 function formatReferencePath(path) {
   if (!Array.isArray(path) || !path.length) return "(root)";
@@ -243,99 +188,16 @@ function setValueAtPath(source, path, value) {
   return true;
 }
 
-function getUpdatePath(path) {
-  if (!Array.isArray(path) || !path.length) return "";
-  if (path.some(part => typeof part === "string" && part.includes("."))) return "";
-  return path.map(part => String(part)).join(".");
-}
+function getRepairData(item, path, nextValue) {
+  const hasLiteralDot = path.some(part => typeof part === "string" && part.includes("."));
+  // Send nested data for literal dots, or the complete containing array for numeric paths.
+  const boundary = hasLiteralDot ? 0 : path.findIndex(part => typeof part === "number");
+  if (boundary < 0) return { [path.join(".")]: nextValue };
 
-function addReference(references, seen, data) {
-  const rawUuid = String(data.rawUuid ?? "").trim();
-  const normalizedUuid = normalizeReferenceUuid(rawUuid, { legacyCompendium: data.syntax === "inline-compendium" });
-  if (!rawUuid || !isPotentialCompendiumUuid(normalizedUuid)) return;
-
-  const key = `${data.pathLabel}|${data.syntax}|${rawUuid}|${data.start ?? 0}`;
-  if (seen.has(key)) return;
-  seen.add(key);
-  references.push({ ...data, rawUuid, normalizedUuid });
-}
-
-function extractReferencesFromString(value, path) {
-  const text = String(value ?? "");
-  const references = [];
-  const seen = new Set();
-  const inlineRanges = [];
-  const pathLabel = formatReferencePath(path);
-
-  for (const match of text.matchAll(INLINE_UUID_PATTERN)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    inlineRanges.push([start, end]);
-    addReference(references, seen, {
-      syntax: "inline-uuid",
-      rawUuid: match[1],
-      label: getLabelFromInlineSuffix(match[2]),
-      path,
-      pathLabel,
-      sourceValue: text,
-      start,
-      end
-    });
-  }
-
-  for (const match of text.matchAll(INLINE_COMPENDIUM_PATTERN)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    inlineRanges.push([start, end]);
-    addReference(references, seen, {
-      syntax: "inline-compendium",
-      rawUuid: match[1],
-      label: getLabelFromInlineSuffix(match[2]),
-      path,
-      pathLabel,
-      sourceValue: text,
-      start,
-      end
-    });
-  }
-
-  for (const match of text.matchAll(DIRECT_UUID_PATTERN)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (inlineRanges.some(([rangeStart, rangeEnd]) => rangesOverlap(start, end, rangeStart, rangeEnd))) continue;
-
-    const rawUuid = stripTrailingReferencePunctuation(match[0]);
-    addReference(references, seen, {
-      syntax: "direct",
-      rawUuid,
-      label: "",
-      path,
-      pathLabel,
-      sourceValue: text,
-      start,
-      end: start + rawUuid.length
-    });
-  }
-
-  // Bare legacy references have no Compendium prefix for the token matcher.
-  // Only accept a whole UUID here; prose and inline links are handled above.
-  const trimmed = text.trim();
-  if (!references.length && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$/.test(trimmed)) {
-    const start = text.indexOf(trimmed);
-    addReference(references, seen, {
-      syntax: "direct",
-      rawUuid: trimmed,
-      label: "",
-      path,
-      pathLabel,
-      sourceValue: text,
-      start,
-      end: start + trimmed.length,
-      exact: true
-    });
-  }
-
-  return references;
+  setValueAtPath(item, path, nextValue);
+  if (boundary === 0) return item;
+  const containerPath = path.slice(0, boundary);
+  return { [containerPath.join(".")]: getValueAtPath(item, containerPath) };
 }
 
 function pathPartEquals(value, expected) {
@@ -359,7 +221,10 @@ export function findUuidReferencesInSource(source) {
   const walk = (value, path = []) => {
     if (value == null || shouldSkipPath(path)) return;
     if (typeof value === "string") {
-      references.push(...extractReferencesFromString(value, path));
+      const pathLabel = formatReferencePath(path);
+      for (const reference of findCompendiumReferences(value)) {
+        references.push({ ...reference, path, pathLabel, sourceValue: value });
+      }
       return;
     }
     if (Array.isArray(value)) {
@@ -377,64 +242,79 @@ export function findUuidReferencesInSource(source) {
   return references;
 }
 
-async function resolveCompendiumUuidFromIndex(uuid) {
+function findEmbeddedTarget(source, path) {
+  for (let i = 0; source && i < path.length; i += 2) {
+    source = getEmbeddedDocumentsByName(source, path[i]).find(entry => documentIdOf(entry) === path[i + 1]);
+  }
+  return source;
+}
+
+function resolveOnce(cache, key, resolve) {
+  if (!cache?.has(key)) {
+    const result = Promise.resolve().then(resolve);
+    if (!cache) return result;
+    cache.set(key, result);
+  }
+  return cache.get(key);
+}
+
+async function resolveCompendiumUuid(uuid, cache) {
+  const [documentUuid] = uuid.split("#", 1);
   const packs = collectionValues(game.packs)
     .filter(pack => pack?.collection)
     .sort((a, b) => b.collection.length - a.collection.length);
-  const pack = packs.find(candidate => uuid.startsWith(`Compendium.${candidate.collection}.`));
+  const pack = packs.find(candidate => documentUuid.startsWith(`Compendium.${candidate.collection}.`));
   if (!pack) return { found: false, reason: "Target compendium pack was not found." };
 
-  const remainder = uuid.slice(`Compendium.${pack.collection}.`.length).split(".").filter(Boolean);
+  const remainder = documentUuid.slice(`Compendium.${pack.collection}.`.length).split(".");
   const documentName = getPackDocumentName(pack);
   if (remainder[0] === documentName) remainder.shift();
 
   const documentId = remainder.shift();
   if (!documentId) return { found: false, reason: "Target document ID is missing." };
+  if (remainder.length % 2) return { found: false, reason: "Target UUID has an incomplete embedded document path." };
 
-  let degraded = false;
-  const sources = await getRawCompendiumIndex(pack, {
-    linkAudit: true,
-    onFallback: () => { degraded = true; }
-  });
-  let source = sources.find(entry => documentIdOf(entry) === documentId);
-  if (!source) return { found: false, reason: "Target document was not found.", degraded };
-
-  while (remainder.length >= 2) {
-    const embeddedName = remainder.shift();
-    const embeddedId = remainder.shift();
-    source = getEmbeddedDocumentsByName(source, embeddedName).find(entry => documentIdOf(entry) === embeddedId);
-    if (!source) {
-      const reason = degraded
-        ? `Target embedded ${embeddedName} could not be verified because this pack only returned a basic index.`
-        : `Target embedded ${embeddedName} was not found.`;
-      return { found: false, reason, degraded };
-    }
+  try {
+    const index = await resolveOnce(cache, `index:${pack.collection}`, async () => {
+      if (!pack.getIndex) throw new Error("Target pack has no index.");
+      const entries = await getRawCompendiumIndex(pack, { linkAudit: true });
+      return new Map(entries.map(entry => [documentIdOf(entry), entry]));
+    });
+    const indexEntry = index.get(documentId);
+    if (!indexEntry) return { found: false, reason: "Target document was not found." };
+    if (findEmbeddedTarget(indexEntry, remainder)) return { found: true };
+  } catch {
+    // If even the basic index is unavailable, try loading the parent directly.
   }
 
-  if (remainder.length) return { found: false, reason: "Target UUID has an incomplete embedded document path.", degraded };
-  return { found: true, degraded };
+  const unverified = {
+    found: false, unverified: true, degraded: true,
+    reason: "The target could not be verified because its compendium document could not be loaded."
+  };
+  try {
+    const source = await resolveOnce(cache, `document:${pack.collection}.${documentId}`, async () =>
+      getDocumentSource(await pack.getDocument?.(documentId))
+    );
+    if (!source) return unverified;
+    if (!findEmbeddedTarget(source, remainder)) {
+      return { found: false, reason: "Target embedded document was not found." };
+    }
+    return { found: true };
+  } catch {
+    return unverified;
+  }
 }
 
 async function resolveUuid(uuid, cache) {
   if (!uuid) return { found: false, reason: "Empty UUID." };
   if (!isPotentialCompendiumUuid(uuid)) return { found: false, reason: "UUID is not a compendium UUID." };
-  if (cache?.has(uuid)) return cache.get(uuid);
-
-  const promise = (async () => {
-    try {
-      return await resolveCompendiumUuidFromIndex(uuid);
-    } catch (err) {
-      return { found: false, reason: err?.message ?? "UUID resolution failed." };
-    }
-  })();
-
-  cache?.set(uuid, promise);
-  return promise;
+  return resolveOnce(cache, uuid, () => resolveCompendiumUuid(uuid, cache));
 }
 
 async function collectBrokenLinksForItemContext({
   brokenLinks,
   resolutionCache,
+  includeUnverified,
   sourceScope,
   itemContext,
   documentId,
@@ -455,7 +335,7 @@ async function collectBrokenLinksForItemContext({
     const fullPath = [...itemContext.itemPath, ...reference.path];
     const fullPathLabel = formatReferencePath(fullPath);
     const resolution = await resolveUuid(reference.normalizedUuid, resolutionCache);
-    if (resolution.found) continue;
+    if (resolution.found || (resolution.unverified && !includeUnverified)) continue;
 
     const sourceUuid = sourceScope === "world"
       ? getWorldItemSourceUuid(documentId, itemId, { actorId: itemContext.actorId })
@@ -487,6 +367,7 @@ async function collectBrokenLinksForItemContext({
       sourceUuid,
       reason: resolution.reason,
       resolutionDegraded: resolution.degraded === true,
+      resolutionUnverified: resolution.unverified === true,
       ...reference,
       path: fullPath,
       pathLabel: fullPathLabel,
@@ -508,7 +389,7 @@ function sortBrokenLinks(brokenLinks) {
   );
 }
 
-export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null, onPackScanned = null, resolutionCache = new Map() } = {}) {
+export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null, onPackScanned = null, resolutionCache = new Map(), includeUnverified = false } = {}) {
   const brokenLinks = [];
 
   for (const pack of packs ?? []) {
@@ -540,6 +421,7 @@ export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null,
         await collectBrokenLinksForItemContext({
           brokenLinks,
           resolutionCache,
+          includeUnverified,
           sourceScope: "compendium",
           itemContext,
           documentId,
@@ -557,7 +439,7 @@ export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null,
   return sortBrokenLinks(brokenLinks);
 }
 
-export async function findBrokenLinksInWorld({ includeItems = true, includeActors = true, resolutionCache = new Map() } = {}) {
+export async function findBrokenLinksInWorld({ includeItems = true, includeActors = true, resolutionCache = new Map(), includeUnverified = false } = {}) {
   const brokenLinks = [];
   const worldDocuments = [];
 
@@ -580,6 +462,7 @@ export async function findBrokenLinksInWorld({ includeItems = true, includeActor
       await collectBrokenLinksForItemContext({
         brokenLinks,
         resolutionCache,
+        includeUnverified,
         sourceScope: "world",
         itemContext,
         documentId,
@@ -595,132 +478,39 @@ export async function findBrokenLinksInWorld({ includeItems = true, includeActor
   return sortBrokenLinks(brokenLinks);
 }
 
-function replaceInlineUuid(text, rawUuid, replacementUuid) {
-  const pattern = new RegExp(`@UUID\\[${escapeRegExp(rawUuid)}\\]`, "g");
-  return text.replace(pattern, `@UUID[${replacementUuid}]`);
-}
+function getFixedStringValue(text, link, { replacementUuid, clear }) {
+  if (typeof text !== "string" || (link.sourceValue != null && text !== link.sourceValue)) return text;
 
-function replaceInlineCompendium(text, rawUuid, replacementUuid) {
-  const pattern = new RegExp(`@Compendium\\[${escapeRegExp(rawUuid)}\\]`, "g");
-  return text.replace(pattern, `@UUID[${replacementUuid}]`);
-}
+  const matches = findCompendiumReferences(text).filter(reference =>
+    reference.syntax === link.syntax && reference.normalizedUuid === link.normalizedUuid
+    && (link.start == null || reference.start === link.start)
+  );
+  if (matches.length !== 1) return text;
 
-function replaceDirectUuid(text, rawUuid, normalizedUuid, replacementUuid) {
-  const exact = text.trim();
-  if (exact === rawUuid || exact === normalizedUuid) return replacementUuid;
-  let next = text.replaceAll(rawUuid, replacementUuid);
-  if (normalizedUuid !== rawUuid) next = next.replaceAll(normalizedUuid, replacementUuid);
-  return next;
-}
-
-function clearInlineReference(text, syntax, rawUuid) {
-  const command = syntax === "inline-compendium" ? "Compendium" : "UUID";
-  const pattern = new RegExp(`@${command}\\[${escapeRegExp(rawUuid)}\\](\\{([^}]*)\\})?`, "g");
-  return text.replace(pattern, (_match, _labelWrapper, label) => label ?? "");
-}
-
-function clearDirectUuid(text, rawUuid, normalizedUuid) {
-  const exact = text.trim();
-  if (exact === rawUuid || exact === normalizedUuid) return "";
-  let next = text.replaceAll(rawUuid, "");
-  if (normalizedUuid !== rawUuid) next = next.replaceAll(normalizedUuid, "");
-  return next.replace(/\s{2,}/g, " ").trim();
-}
-
-function getFixedStringValue(currentValue, link, { replacementUuid = "", clear = false } = {}) {
-  const text = String(currentValue ?? "");
-  if (clear) {
-    if (["inline-uuid", "inline-compendium"].includes(link.syntax)) return clearInlineReference(text, link.syntax, link.rawUuid);
-    return clearDirectUuid(text, link.rawUuid, link.normalizedUuid);
+  const { syntax, start, end, targetStart, targetEnd, label } = matches[0];
+  if (clear) return text.slice(0, start) + label + text.slice(end);
+  if (syntax === "inline-compendium") {
+    return text.slice(0, start) + "@UUID[" + text.slice(start + "@Compendium[".length, targetStart)
+      + replacementUuid + text.slice(targetEnd);
   }
-  if (link.syntax === "inline-uuid") return replaceInlineUuid(text, link.rawUuid, replacementUuid);
-  if (link.syntax === "inline-compendium") return replaceInlineCompendium(text, link.rawUuid, replacementUuid);
-  return replaceDirectUuid(text, link.rawUuid, link.normalizedUuid, replacementUuid);
+  return text.slice(0, targetStart) + replacementUuid + text.slice(targetEnd);
 }
 
 async function validateReplacementUuid(replacementUuid, { clear = false } = {}) {
-  const normalizedReplacement = clear ? "" : normalizeReplacementUuid(replacementUuid);
-  if (clear) return normalizedReplacement;
+  if (clear) return "";
+  const normalizedReplacement = normalizeReferenceUuid(replacementUuid);
 
-  if (!normalizedReplacement) {
+  if (!isPotentialCompendiumUuid(normalizedReplacement)) {
     warn("Enter a valid compendium UUID, such as Compendium.package.pack.documentId.");
     return null;
   }
 
   const resolution = await resolveUuid(normalizedReplacement, new Map());
   if (!resolution.found) {
-    warn(`Replacement compendium UUID could not be resolved: ${normalizedReplacement}`);
+    warn(`Replacement compendium UUID could not be resolved: ${normalizedReplacement}. ${resolution.reason}`);
     return null;
   }
   return normalizedReplacement;
-}
-
-function getItemReferenceUpdate(itemDocument, link, { replacementUuid, clear }) {
-  const referencePath = link.referencePath ?? (link.actorId ? link.path?.slice(2) : link.path);
-  const source = deepClone(getDocumentSource(itemDocument));
-  const currentValue = getValueAtPath(source, referencePath);
-  if (typeof currentValue !== "string") {
-    warn("The stored reference is no longer a string and cannot be updated automatically.");
-    return null;
-  }
-
-  const nextValue = getFixedStringValue(currentValue, link, { replacementUuid, clear });
-  if (nextValue === currentValue) {
-    warn("No matching broken compendium UUID was found at that path. Re-run the link check and try again.");
-    return null;
-  }
-  if (!setValueAtPath(source, referencePath, nextValue)) {
-    warn("Could not update the broken compendium UUID path.");
-    return null;
-  }
-
-  // Foundry array fields must be updated as arrays, not dotted numeric paths.
-  const arrayIndex = referencePath.findIndex(part => typeof part === "number");
-  const updateParts = arrayIndex < 0 ? referencePath : referencePath.slice(0, arrayIndex);
-  const updatePath = getUpdatePath(updateParts);
-  return updatePath ? { [updatePath]: getValueAtPath(source, updateParts) } : source;
-}
-
-async function applyWorldBrokenLinkFix(link, { replacementUuid = "", clear = false } = {}) {
-  const normalizedReplacement = await validateReplacementUuid(replacementUuid, { clear });
-  if (normalizedReplacement === null) return null;
-
-  try {
-    const isEmbeddedItem = !!link.actorId;
-    const document = isEmbeddedItem ? game.actors?.get?.(link.actorId) : game.items?.get?.(link.documentId);
-    if (!document) {
-      warn(isEmbeddedItem ? "Assigned actor not found." : "Source world item not found.");
-      return null;
-    }
-
-    const itemDocument = isEmbeddedItem ? document.items?.get?.(link.itemId) : document;
-    if (!itemDocument) {
-      warn("Source item not found.");
-      return null;
-    }
-
-    const updateData = getItemReferenceUpdate(itemDocument, link, { replacementUuid: normalizedReplacement, clear });
-    if (!updateData) return null;
-    if (isEmbeddedItem) updateData._id = link.itemId;
-
-    if (isEmbeddedItem) await document.updateEmbeddedDocuments("Item", [updateData]);
-    else await document.update(updateData);
-
-    const action = clear ? "cleared" : "replaced";
-    notifyInfo(`Broken compendium UUID ${action} in ${link.sourceName}.`);
-    return {
-      sourceScope: "world",
-      documentId: link.documentId,
-      itemId: link.itemId,
-      actorId: link.actorId,
-      path: link.pathLabel,
-      replacementUuid: normalizedReplacement,
-      cleared: clear
-    };
-  } catch (err) {
-    error("Failed to fix broken world item compendium UUID.", err);
-    return null;
-  }
 }
 
 export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = false } = {}) {
@@ -728,50 +518,65 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
     warn("Only the GM can fix compendium links.");
     return null;
   }
-  if (link?.sourceScope === "world") return applyWorldBrokenLinkFix(link, { replacementUuid, clear });
+  if (!link || link.resolutionUnverified) return null;
 
-  const pack = resolvePack(link?.packId);
-  if (!pack) {
+  const isWorld = link.sourceScope === "world";
+  const pack = isWorld ? null : resolvePack(link.packId);
+  if (!isWorld && !pack) {
     warn("Compendium pack not found.");
     return null;
   }
 
   const normalizedReplacement = await validateReplacementUuid(replacementUuid, { clear });
-  if (normalizedReplacement === null) return null;
-  if (!await ensurePackWritable(pack)) return null;
+  if (normalizedReplacement === null || (pack && !await ensurePackWritable(pack))) return null;
 
   try {
-    const document = await pack.getDocument(link.documentId);
-    if (!document) {
+    const parent = pack
+      ? await pack.getDocument(link.documentId)
+      : link.actorId ? game.actors?.get?.(link.actorId) : game.items?.get?.(link.documentId);
+    const item = link.actorId ? parent?.items?.get?.(link.itemId) : parent;
+    if (!item) {
       warn("Source item not found.");
       return null;
     }
 
-    const isEmbeddedItem = !!link.actorId;
-    const itemDocument = isEmbeddedItem ? document.items?.get?.(link.itemId) : document;
-    if (!itemDocument) {
-      warn("Source item not found.");
+    // Older scan results also carry itemPath; never use its array index to address an Actor's Item.
+    const path = link.referencePath ?? (link.actorId && pack ? link.path?.slice(2) : link.path);
+    if (!path?.length) return null;
+    const source = getDocumentSource(item);
+    const currentValue = getValueAtPath(source, path);
+    const nextValue = getFixedStringValue(currentValue, link, { replacementUuid: normalizedReplacement, clear });
+    if (nextValue === currentValue) {
+      warn("The link or its field has changed. Re-run the link check before repairing it.");
       return null;
     }
 
-    const updateData = getItemReferenceUpdate(itemDocument, link, { replacementUuid: normalizedReplacement, clear });
-    if (!updateData) return null;
-    updateData._id = isEmbeddedItem ? link.itemId : link.documentId;
-
-    if (isEmbeddedItem) await document.updateEmbeddedDocuments("Item", [updateData]);
-    else {
+    const updateData = getRepairData(source, path, nextValue);
+    let updated;
+    if (link.actorId) {
+      [updated] = await parent.updateEmbeddedDocuments("Item", [{ ...updateData, _id: link.itemId }]);
+    } else if (pack) {
       const documentClass = getDocumentClassForPack(pack);
-      if (!documentClass?.updateDocuments) throw new Error(`Could not resolve document class for ${pack.documentName ?? "this pack"}.`);
-      await documentClass.updateDocuments([updateData], { pack: pack.collection });
+      [updated] = await documentClass.updateDocuments([{ ...updateData, _id: link.documentId }], { pack: pack.collection });
+    } else {
+      delete updateData._id;
+      updated = await item.update(updateData);
     }
-    resetCompendiumIndexCache(pack);
-    pack.render?.({ force: false });
-    ui.compendium?.render?.({ force: false });
 
-    const action = clear ? "cleared" : "replaced";
-    notifyInfo(`Broken compendium UUID ${action} in ${link.sourceName}.`);
+    if (!updated) {
+      warn("Foundry did not apply the link repair.");
+      return null;
+    }
+
+    if (pack) {
+      resetCompendiumIndexCache(pack);
+      pack.render?.({ force: false });
+      ui.compendium?.render?.({ force: false });
+    }
+
+    notifyInfo("Broken compendium UUID " + (clear ? "cleared" : "replaced") + " in " + link.sourceName + ".");
     return {
-      packId: pack.collection,
+      ...(pack ? { packId: pack.collection } : { sourceScope: "world", itemId: link.itemId, actorId: link.actorId }),
       documentId: link.documentId,
       path: link.pathLabel,
       replacementUuid: normalizedReplacement,

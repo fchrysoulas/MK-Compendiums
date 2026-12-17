@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.4
+
+- Check embedded compendium targets directly when the index cannot verify them, and report unverified links separately from missing targets.
+- Repair only the selected UUID occurrence, including legacy inline links with padding, without changing nearby links, labels, or whitespace.
+- Share UUID parsing between audits, repairs, and imports to preserve embedded IDs and avoid rewriting links to unrelated or omitted compendium documents.
+
 ## 1.4.3
 
 - Fixed duplicate UUID detection so clearing or replacing a broken link preserves description text and unrelated links.

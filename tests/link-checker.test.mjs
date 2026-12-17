@@ -60,7 +60,10 @@ test("clearing or replacing a leading broken link preserves prose and valid link
     const source = { _id: "source", name: "Example", system: { description: `@UUID[${MISSING_UUID}]{Broken}${suffix}` } };
     game.items.set(source._id, {
       toObject: () => structuredClone(source),
-      update: async update => { source.system.description = update["system.description"]; }
+      update: async update => {
+        source.system.description = update["system.description"];
+        return source;
+      }
     });
     const links = await findBrokenLinksInWorld({ includeActors: false });
     assert.equal(links.length, 1);

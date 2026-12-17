@@ -324,11 +324,13 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
           if (result?.failed) failedPacks += 1;
           else if (result?.degraded) degradedPacks += 1;
         },
+        includeUnverified: true,
         resolutionCache
       });
       const worldLinkResults = includeWorld ? await findBrokenLinksInWorld({
         includeItems: worldOptions.includeItems,
         includeActors: worldOptions.includeActors,
+        includeUnverified: true,
         resolutionCache
       }) : [];
       const linkResults = [...compendiumLinkResults, ...worldLinkResults].sort((a, b) =>
@@ -341,12 +343,15 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
 
       if (requestId !== this._searchRequest) return;
       this.browserState.linkResults = linkResults;
+      const unverified = linkResults.filter(link => link.resolutionUnverified).length;
+      const broken = linkResults.length - unverified;
       const auditNotes = [
+        unverified ? `${unverified} link(s) could not be verified.` : "",
         failedPacks ? `${failedPacks} pack(s) could not be checked.` : "",
-        degradedPacks ? `${degradedPacks} pack(s) returned only a basic index; embedded-link results may be incomplete.` : ""
+        degradedPacks ? `${degradedPacks} source pack(s) returned only a basic index; the audit may be incomplete.` : ""
       ].filter(Boolean).join(" ");
-      this.browserState.message = linkResults.length
-        ? `${linkResults.length} broken item compendium UUID link(s) found.${auditNotes ? ` ${auditNotes}` : ""}`
+      this.browserState.message = broken
+        ? `${broken} broken item compendium UUID link(s) found.${auditNotes ? ` ${auditNotes}` : ""}`
         : auditNotes
           ? `No broken item compendium UUID links found. ${auditNotes}`
           : "No broken item compendium UUID links found in matching compendiums or world items.";
@@ -435,7 +440,7 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
         <div class="mkcm-result-image"><img class="mkcm-result-img" src="${escapeHtml(link.sourceImg)}" alt="" /></div>
         <div class="mkcm-result-main">
           <div class="mkcm-broken-link-header"><div class="mkcm-broken-link-title"><i class="fas fa-unlink"></i> ${escapeHtml(link.itemName ?? link.sourceName)}</div><div class="mkcm-broken-link-badges"><span class="mkcm-broken-link-badge">${escapeHtml(link.itemType ?? link.sourceType ?? "Item")}</span><span class="mkcm-broken-link-badge">${escapeHtml(sourceKind)}</span></div></div>
-          <div class="mkcm-broken-link-target"><span>Missing target</span><code title="${escapeHtml(link.normalizedUuid)}">${escapeHtml(link.normalizedUuid)}</code></div>
+          <div class="mkcm-broken-link-target"><span>${link.resolutionUnverified ? "Unverified target" : "Missing target"}</span><code title="${escapeHtml(link.normalizedUuid)}">${escapeHtml(link.normalizedUuid)}</code></div>
           <div class="mkcm-broken-link-details">
             <div><span>Assigned Actor</span><strong title="${escapeHtml(link.actorUuid ?? "")}">${escapeHtml(assignedActor)}</strong></div>
             <div><span>${sourceGroupLabel}</span><strong>${escapeHtml(link.packTitle)}</strong></div>
@@ -454,7 +459,7 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
     const resultsListClass = this.browserState.resultsView === "icons" && canUseIconResults ? " mkcm-results-icons" : "";
     return `<div class="mkcm-browser">${this.buildFiltersHtml()}<div class="mkcm-browser-body">
       <aside class="mkcm-browser-sidebar"><section><h3>Compendium Packs</h3><div class="mkcm-pack-list">${this.buildPackListHtml()}</div></section></aside>
-      <main class="mkcm-browser-results"><div class="mkcm-results-header"><div class="mkcm-results-heading"><strong>${this.browserState.linkAuditActive && this.canManageCompendiums ? "Broken Links" : "Results"}</strong><span class="mkcm-results-status">${escapeHtml(this.browserState.message)}</span></div>
+      <main class="mkcm-browser-results"><div class="mkcm-results-header"><div class="mkcm-results-heading"><strong>${this.browserState.linkAuditActive && this.canManageCompendiums ? "Link Audit" : "Results"}</strong><span class="mkcm-results-status">${escapeHtml(this.browserState.message)}</span></div>
         ${canUseIconResults ? `<label class="mkcm-results-view" title="Choose how search results are displayed"><i class="fas fa-table-cells-large" aria-hidden="true"></i><span>View</span><select name="resultsView" aria-label="Results display"><option value="list" ${this.browserState.resultsView === "list" ? "selected" : ""}>List</option><option value="icons" ${this.browserState.resultsView === "icons" ? "selected" : ""}>Icons</option></select></label>` : ""}
       </div><div class="mkcm-results-list${resultsListClass}">${this.buildResultsHtml()}</div></main>
     </div></div>`;

@@ -1,4 +1,5 @@
 import { MODULE_ID, getModuleVersion, DEFAULT_BATCH_SIZE, DEFAULT_INDEX_CONCURRENCY } from './constants.js';
+import { findCompendiumReferences } from './compendium-references.js';
 
 export function log(...args) {
   console.log(`${MODULE_ID} v${getModuleVersion()} |`, ...args);
@@ -327,11 +328,6 @@ const REFERENCE_TEXT_MARKERS = [
   "Combat.", "Item.", "JournalEntry.", "Macro.", "Playlist.", "RollTable.", "Scene."
 ];
 
-const COMPENDIUM_REFERENCE_PATTERN = /(Compendium\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}|@Compendium\[[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}\])/g;
-
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function getKeyTokens(key) {
   const text = String(key ?? "");
@@ -356,91 +352,72 @@ function hasReferenceMarker(value) {
   return REFERENCE_TEXT_MARKERS.some(marker => text.includes(marker));
 }
 
-function replaceBoundedIdToken(value, oldId, newId) {
-  const pattern = new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(oldId)}(?=$|[^A-Za-z0-9_-])`, "g");
-  return value.replace(pattern, (_match, prefix) => `${prefix}${newId}`);
+function rewriteLocalReferences(text, idMap, key, parentKey) {
+  if (!idMap?.size) return text;
+  if (!hasReferenceMarker(text) && !hasReferenceKey(key, parentKey)) return text;
+  return text.replace(/[\w-]+/g, id => idMap.get(id) ?? id);
 }
 
-export function rewriteStringReferences(value, idMap, { key = "", parentKey = "", isObjectKey = false, skipCompendiumReferences = false } = {}) {
-  let next = String(value ?? "");
-  if (!idMap?.size) return next;
+function remapCompendiumTarget(reference, plan) {
+  const [, packageId, packName, ...path] = reference.normalizedUuid.split(".");
+  const entry = plan?.get(packageId + "." + packName);
+  if (!entry) return reference.rawUuid;
 
-  const exactMatch = idMap.get(next);
-  if (exactMatch) return exactMatch;
+  const idIndex = path[0] === entry.documentName ? 1 : 0;
+  const [documentId, anchor = ""] = (path[idIndex] ?? "").split(/(?=#)/, 2);
+  const newId = entry.documentIdMap.get(documentId);
+  if (!newId) return reference.rawUuid;
 
-  if (!hasReferenceMarker(next) && !hasReferenceKey(key, parentKey) && !(isObjectKey && hasReferenceMarker(next))) return next;
-
-  if (skipCompendiumReferences) {
-    return next.split(COMPENDIUM_REFERENCE_PATTERN).map((part, index) => index % 2
-      ? part
-      : rewriteStringReferences(part, idMap, { key, parentKey, isObjectKey })
-    ).join("");
-  }
-
-  for (const [oldId, newId] of idMap.entries()) {
-    if (!oldId || !newId || oldId === newId) continue;
-    next = replaceBoundedIdToken(next, oldId, newId);
-  }
-  return next;
+  path[idIndex] = newId + anchor;
+  const prefix = reference.rawUuid.startsWith("Compendium.") ? "Compendium." : "";
+  return prefix + entry.targetPackId + "." + path.join(".");
 }
 
-export function rewriteValueReferences(value, idMap, key = "", parentKey = "", options = {}) {
-  if (!idMap?.size) return value;
-  if (typeof value === "string") return rewriteStringReferences(value, idMap, { ...options, key, parentKey });
-  if (Array.isArray(value)) return value.map(item => rewriteValueReferences(item, idMap, key, parentKey, options));
+export function rewriteStringReferences(value, idMap, { key = "", parentKey = "", plan } = {}) {
+  const text = String(value ?? "");
+  if (!idMap?.size && !plan?.size) return text;
+  if (!plan) return idMap.get(text) ?? rewriteLocalReferences(text, idMap, key, parentKey);
+
+  const isKnownPack = packId => plan?.has(packId) || !!globalThis.game?.packs?.get?.(packId);
+  const references = findCompendiumReferences(text, isKnownPack);
+  if (!references.length) return idMap?.get(text) ?? rewriteLocalReferences(text, idMap, key, parentKey);
+
+  let cursor = 0;
+  let rewritten = "";
+  for (const reference of references) {
+    // Pack-qualified targets must never go through the unqualified ID rewrite.
+    rewritten += rewriteLocalReferences(text.slice(cursor, reference.start), idMap, key, parentKey);
+    rewritten += text.slice(reference.start, reference.targetStart)
+      + remapCompendiumTarget(reference, plan) + text.slice(reference.targetEnd, reference.end);
+    cursor = reference.end;
+  }
+  return rewritten + rewriteLocalReferences(text.slice(cursor), idMap, key, parentKey);
+}
+
+export function rewriteValueReferences(value, idMap, key = "", parentKey = "", plan) {
+  if (!idMap?.size && !plan?.size) return value;
+  if (typeof value === "string") return rewriteStringReferences(value, idMap, { key, parentKey, plan });
+  if (Array.isArray(value)) return value.map(item => rewriteValueReferences(item, idMap, key, parentKey, plan));
   if (value && typeof value === "object") {
-    const rewritten = {};
-    for (const [childKey, child] of Object.entries(value)) {
-      const rewrittenKey = rewriteStringReferences(childKey, idMap, { ...options, key: childKey, parentKey: key, isObjectKey: true });
-      rewritten[rewrittenKey] = rewriteValueReferences(child, idMap, childKey, key, options);
-    }
-    return rewritten;
+    return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [
+      rewriteStringReferences(childKey, idMap, { key: childKey, parentKey: key, plan }),
+      plan && childKey === "_id" ? child : rewriteValueReferences(child, idMap, childKey, key, plan)
+    ]));
   }
   return value;
 }
 
-export function rewriteDocumentReferences(data, documentIdMap, options = {}) {
-  if (!documentIdMap?.size) return data;
-  return rewriteValueReferences(data, documentIdMap, "", "", options);
-}
-
-function rewriteCompendiumUuidForPlan(text, plan) {
-  const entries = (plan ?? []).filter(entry => entry?.sourcePackId)
-    .sort((a, b) => b.sourcePackId.length - a.sourcePackId.length);
-
-  // Match each original reference once so overlapping source/target pack names
-  // cannot cause one plan entry's output to be rewritten by another entry.
-  return String(text ?? "").replace(COMPENDIUM_REFERENCE_PATTERN, match => {
-    const legacy = match.startsWith("@Compendium[");
-    const target = legacy ? match.slice("@Compendium[".length, -1) : match.slice("Compendium.".length);
-    const entry = entries.find(entry => target.startsWith(`${entry.sourcePackId}.`));
-    if (!entry) return match;
-
-    const parts = target.slice(entry.sourcePackId.length + 1).split(".");
-    const idIndex = entry.documentName && parts[0] === entry.documentName ? 1 : 0;
-    const idMap = entry.documentIdMap instanceof Map ? entry.documentIdMap : new Map(entry.documentIdMap ?? []);
-    const newId = idMap.get(parts[idIndex]);
-    if (!newId) return match;
-
-    parts[idIndex] = newId;
-    const rewritten = `${entry.targetPackId ?? entry.sourcePackId}.${parts.join(".")}`;
-    return legacy ? `@Compendium[${rewritten}]` : `Compendium.${rewritten}`;
-  });
+export function rewriteDocumentReferences(data, documentIdMap, referencePlan) {
+  const plan = referencePlan && new Map(referencePlan.map(entry => [entry.sourcePackId, {
+    documentName: entry.documentName,
+    targetPackId: entry.targetPackId ?? entry.sourcePackId,
+    documentIdMap: entry.documentIdMap instanceof Map ? entry.documentIdMap : new Map(entry.documentIdMap ?? [])
+  }]));
+  return rewriteValueReferences(data, documentIdMap, "", "", plan);
 }
 
 export function rewriteCompendiumReferences(value, referencePlan) {
-  if (!referencePlan?.length) return value;
-  if (typeof value === "string") return rewriteCompendiumUuidForPlan(value, referencePlan);
-  if (Array.isArray(value)) return value.map(item => rewriteCompendiumReferences(item, referencePlan));
-  if (value && typeof value === "object") {
-    const rewritten = {};
-    for (const [key, child] of Object.entries(value)) {
-      const nextKey = rewriteCompendiumUuidForPlan(key, referencePlan);
-      rewritten[nextKey] = rewriteCompendiumReferences(child, referencePlan);
-    }
-    return rewritten;
-  }
-  return value;
+  return rewriteDocumentReferences(value, null, referencePlan);
 }
 
 export function normalizeFolderReference(value) {

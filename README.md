@@ -91,3 +91,5 @@ const pack = game.packs.get("world.your-pack-name");
 const brokenLinks = await game.modules.get("mk-compendiums").api.findBrokenLinksInPacks([pack]);
 const worldBrokenLinks = await game.modules.get("mk-compendiums").api.findBrokenLinksInWorld();
 ```
+
+The browser distinguishes missing targets from targets it couldn't verify. To include unverified links in API results, pass `{ includeUnverified: true }` in the options and check each result's `resolutionUnverified` flag. Only confirmed broken links can be passed to the repair API. After repairing a link, rescan before repairing another link in the same field.

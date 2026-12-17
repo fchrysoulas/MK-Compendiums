@@ -29,7 +29,6 @@ import {
   notifyInfo,
   resolveFolderInPack,
   resolvePack,
-  rewriteCompendiumReferences,
   rewriteDocumentReferences,
   runBatched,
   warn
@@ -266,14 +265,10 @@ function prepareEntrySources(rawEntries, {
     const oldDocumentId = documentIdOf(entry);
     const mappedDocumentId = oldDocumentId ? documentIdMap.get(oldDocumentId) : null;
     const cleaned = cleanDocumentData(entry, { preserveIds, preserveFolders });
-
-    if (mappedDocumentId) cleaned._id = mappedDocumentId;
-
     const withFolder = rewriteEntryFolderReference(cleaned, folderIdMap, { preserveFolders, targetFolderId });
-    // Rewrite fully-qualified compendium references first so an ID collision in a
-    // different pack cannot be mistaken for a same-pack document reference.
-    const withGlobalCompendiumReferences = rewriteCompendiumReferences(withFolder, referencePlan);
-    return rewriteDocumentReferences(withGlobalCompendiumReferences, documentIdMap, { skipCompendiumReferences: true });
+    const rewritten = rewriteDocumentReferences(withFolder, documentIdMap, referencePlan);
+    if (mappedDocumentId) rewritten._id = mappedDocumentId;
+    return rewritten;
   });
 }
 
@@ -343,7 +338,8 @@ async function restorePackRecoverySnapshot(pack, snapshot, documentClass) {
 
     const entries = (snapshot.entries ?? []).map(cleanRecoveryDocumentData);
     if (entries.length) {
-      await runBatched(entries, batch => documentClass.createDocuments(batch, getPackCreateOptions(pack, { keepId: true })));
+      const createOptions = { ...getPackCreateOptions(pack, { keepId: true }), keepEmbeddedIds: true };
+      await runBatched(entries, batch => documentClass.createDocuments(batch, createOptions));
     }
 
     await pack.getIndex();
@@ -416,14 +412,9 @@ export async function importPackFromPayload(packIdOrPack, jsonTextOrPayload, opt
     documentIdMap = options.documentIdMap instanceof Map
       ? options.documentIdMap
       : buildDocumentIdMap(rawEntries, { preserveIds });
-
-    const sourcePackId = sourcePackIdForExportBlock(payload);
-    referencePlan = options.referencePlan ?? (sourcePackId ? [{
-      sourcePackId,
-      targetPackId: pack.collection,
-      documentName: exportedDocumentName ?? targetDocumentName,
-      documentIdMap
-    }] : []);
+    const localPlan = buildPackReferencePlan(payload, pack, documentIdMap);
+    referencePlan = (options.referencePlan ?? []).filter(entry => entry.sourcePackId !== localPlan.sourcePackId);
+    if (localPlan.sourcePackId) referencePlan.push(localPlan);
 
     preflightEntries = prepareEntrySources(rawEntries, {
       preserveIds,
@@ -491,10 +482,10 @@ export async function importPackFromPayload(packIdOrPack, jsonTextOrPayload, opt
     let updated = [];
     let skipped = 0;
 
-    if (mode === "new") {
-      created = await runBatched(cleanedEntries, batch => documentClass.createDocuments(batch, getPackCreateOptions(pack, { keepId: true })));
-    } else if (mode === "replace") {
-      created = await runBatched(cleanedEntries, batch => documentClass.createDocuments(batch, getPackCreateOptions(pack, { keepId: preserveIds })));
+    // Both preserved and freshly planned root IDs must be used; embedded UUID tails keep their IDs.
+    const createOptions = { ...getPackCreateOptions(pack, { keepId: true }), keepEmbeddedIds: true };
+    if (mode === "new" || mode === "replace") {
+      created = await runBatched(cleanedEntries, batch => documentClass.createDocuments(batch, createOptions));
     } else {
       const existingIds = await getPackIndexIds(pack);
       const creates = [];
@@ -510,7 +501,7 @@ export async function importPackFromPayload(packIdOrPack, jsonTextOrPayload, opt
         }
       }
 
-      created = await runBatched(creates, batch => documentClass.createDocuments(batch, getPackCreateOptions(pack, { keepId: preserveIds })));
+      created = await runBatched(creates, batch => documentClass.createDocuments(batch, createOptions));
       updated = await runBatched(updates, batch => documentClass.updateDocuments(batch, { pack: pack.collection }));
     }
 
@@ -784,13 +775,19 @@ function sourcePackIdForExportBlock(packExport) {
   return metadata.id ?? metadata.collection ?? (metadata.packageName && metadata.name ? `${metadata.packageName}.${metadata.name}` : null);
 }
 
-function buildDirectoryReferencePlan(importPairs, { preserveIds = true } = {}) {
-  return importPairs.map(({ packExport, targetPack }) => ({
+function buildPackReferencePlan(packExport, targetPack, documentIdMap) {
+  return {
     sourcePackId: sourcePackIdForExportBlock(packExport),
     targetPackId: targetPack.collection,
     documentName: packExport?.pack?.documentName ?? targetPack.documentName ?? targetPack.metadata?.type ?? "",
-    documentIdMap: buildDocumentIdMap(packExport?.entries ?? [], { preserveIds })
-  })).filter(entry => entry.sourcePackId && entry.targetPackId);
+    documentIdMap
+  };
+}
+
+function buildDirectoryReferencePlan(importPairs, { preserveIds = true } = {}) {
+  return importPairs.map(({ packExport, targetPack }) =>
+    buildPackReferencePlan(packExport, targetPack, buildDocumentIdMap(packExport.entries ?? [], { preserveIds }))
+  ).filter(entry => entry.sourcePackId && entry.targetPackId);
 }
 
 export async function importCompendiumDirectoryFolderFromPayload(element, jsonTextOrPayload, options = {}) {
