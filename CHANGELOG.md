@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.0
+
+### Browsing and search
+
+- Search by name, description, or all fields. Combine quoted phrases with exclusions such as `"silver sword" -cursed`. Plain multi-word searches still match contiguous text.
+- Page through search results and link audits 100 entries at a time. Switching between List and Icons keeps the current page.
+- Refresh searches and audits after pack or folder edits. Warn when missing description data makes a search incomplete or requires skipping a pack.
+
+### GM tools
+
+- Open **Manage** to check links and find duplicates together in a separate window without replacing browser results.
+- Compare two packs by document ID. Review exact and possible duplicates within and across packs, inspect field differences, and ignore intentional matches.
+- Inspect incoming references, archive copies, redirect supported links, or consolidate copies into one retained document. Cleanup previews changes, requests a recovery download, verifies writes, and attempts rollback on failure. Locked packs stay read-only.
+- Export a completed link audit as JSON or CSV, including all pages, unverified targets, and warnings about incomplete scans.
+- Export and import internal folder trees from the browser and groups of packs from the Compendium Directory.
+- Back up selected packs with the `backupPacks` macro API. Each pack gets a timestamped JSON download request and an individual result.
+- Track progress and cancel long-running imports, exports, backups, comparisons, duplicate scans, and link checks.
+
+### Import safety
+
+- Preview destinations, warnings, and planned document and folder changes before writing. Macros can request a read-only plan with `previewOnly`.
+- Validate all selected directory packs before creating or modifying any pack. Reject ambiguous destinations, duplicate targets, and circular folder hierarchies. Skip empty directory export blocks.
+- Check recovery data before Replace deletes anything. Verify document and folder IDs after replacement and attempt rollback if a write fails or is cancelled.
+- Report completed, skipped, failed, cancelled, and unstarted packs separately when a directory import stops.
+- Enforce GM permissions on direct macro calls as well as browser controls.
+
+### Maintenance
+
+- Registered an English translation catalog for browser controls, dialogs, progress, and notifications, with English fallback for missing translations.
+- Separated import planning, writes, dialogs, and browser rendering without changing existing macro names.
+- Added pull-request checks for JavaScript syntax and the Node regression suite.
+
 ## 1.4.4
 
 - Check embedded compendium targets directly when the index cannot verify them, and report unverified links separately from missing targets.

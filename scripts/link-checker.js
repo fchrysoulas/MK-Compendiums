@@ -1,4 +1,6 @@
+import { t, th } from "./i18n.js";
 import { waitFormDialog } from './dialogs.js';
+import { withProgress } from './progress.js';
 import { findCompendiumReferences, isPotentialCompendiumUuid, normalizeReferenceUuid } from './compendium-references.js';
 import {
   collectionValues,
@@ -99,7 +101,7 @@ function getItemContexts(pack, document, source, documentId) {
   if (documentName !== "Actor") return [];
 
   const actorId = documentIdOf(source) ?? documentId;
-  const actorName = source?.name ?? document?.name ?? "(Unnamed Actor)";
+  const actorName = source?.name ?? document?.name ?? t("Audit.UnnamedActor");
   const actorType = source?.type ?? "Actor";
   const actorUuid = `Compendium.${pack.collection}.${actorId}`;
 
@@ -138,7 +140,7 @@ function getWorldItemContexts(document, source, documentName) {
 
   if (documentName !== "Actor") return [];
 
-  const actorName = source?.name ?? document?.name ?? "(Unnamed Actor)";
+  const actorName = source?.name ?? document?.name ?? t("Audit.UnnamedActor");
   const actorType = source?.type ?? "Actor";
   const actorUuid = `Actor.${documentId}`;
 
@@ -242,7 +244,7 @@ export function findUuidReferencesInSource(source) {
   return references;
 }
 
-function findEmbeddedTarget(source, path) {
+export function findEmbeddedTarget(source, path) {
   for (let i = 0; source && i < path.length; i += 2) {
     source = getEmbeddedDocumentsByName(source, path[i]).find(entry => documentIdOf(entry) === path[i + 1]);
   }
@@ -264,24 +266,24 @@ async function resolveCompendiumUuid(uuid, cache) {
     .filter(pack => pack?.collection)
     .sort((a, b) => b.collection.length - a.collection.length);
   const pack = packs.find(candidate => documentUuid.startsWith(`Compendium.${candidate.collection}.`));
-  if (!pack) return { found: false, reason: "Target compendium pack was not found." };
+  if (!pack) return { found: false, reason: t("Audit.PackMissing") };
 
   const remainder = documentUuid.slice(`Compendium.${pack.collection}.`.length).split(".");
   const documentName = getPackDocumentName(pack);
   if (remainder[0] === documentName) remainder.shift();
 
   const documentId = remainder.shift();
-  if (!documentId) return { found: false, reason: "Target document ID is missing." };
-  if (remainder.length % 2) return { found: false, reason: "Target UUID has an incomplete embedded document path." };
+  if (!documentId) return { found: false, reason: t("Audit.TargetDocumentIDIsMissing") };
+  if (remainder.length % 2) return { found: false, reason: t("Audit.IncompletePath") };
 
   try {
     const index = await resolveOnce(cache, `index:${pack.collection}`, async () => {
-      if (!pack.getIndex) throw new Error("Target pack has no index.");
+      if (!pack.getIndex) throw new Error(t("Validation.TargetPackHasNoIndex"));
       const entries = await getRawCompendiumIndex(pack, { linkAudit: true });
       return new Map(entries.map(entry => [documentIdOf(entry), entry]));
     });
     const indexEntry = index.get(documentId);
-    if (!indexEntry) return { found: false, reason: "Target document was not found." };
+    if (!indexEntry) return { found: false, reason: t("Audit.TargetDocumentWasNotFound") };
     if (findEmbeddedTarget(indexEntry, remainder)) return { found: true };
   } catch {
     // If even the basic index is unavailable, try loading the parent directly.
@@ -289,7 +291,7 @@ async function resolveCompendiumUuid(uuid, cache) {
 
   const unverified = {
     found: false, unverified: true, degraded: true,
-    reason: "The target could not be verified because its compendium document could not be loaded."
+    reason: t("Audit.Unverified")
   };
   try {
     const source = await resolveOnce(cache, `document:${pack.collection}.${documentId}`, async () =>
@@ -297,7 +299,7 @@ async function resolveCompendiumUuid(uuid, cache) {
     );
     if (!source) return unverified;
     if (!findEmbeddedTarget(source, remainder)) {
-      return { found: false, reason: "Target embedded document was not found." };
+      return { found: false, reason: t("Audit.EmbeddedMissing") };
     }
     return { found: true };
   } catch {
@@ -306,12 +308,13 @@ async function resolveCompendiumUuid(uuid, cache) {
 }
 
 async function resolveUuid(uuid, cache) {
-  if (!uuid) return { found: false, reason: "Empty UUID." };
-  if (!isPotentialCompendiumUuid(uuid)) return { found: false, reason: "UUID is not a compendium UUID." };
+  if (!uuid) return { found: false, reason: t("Audit.EmptyUUID") };
+  if (!isPotentialCompendiumUuid(uuid)) return { found: false, reason: t("Audit.UUIDIsNotACompendium") };
   return resolveOnce(cache, uuid, () => resolveCompendiumUuid(uuid, cache));
 }
 
 async function collectBrokenLinksForItemContext({
+  progress,
   brokenLinks,
   resolutionCache,
   includeUnverified,
@@ -327,11 +330,12 @@ async function collectBrokenLinksForItemContext({
 }) {
   const itemSource = itemContext.itemSource;
   const itemId = itemContext.itemId;
-  const itemName = itemSource?.name ?? "(Unnamed Item)";
+  const itemName = itemSource?.name ?? t("Audit.UnnamedItem");
   const itemType = itemSource?.type ?? "Item";
   const itemImg = itemSource?.img ?? itemSource?.thumb ?? itemSource?.thumbnail ?? "icons/svg/item-bag.svg";
 
   for (const reference of findUuidReferencesInSource(itemSource)) {
+    await progress.yieldIfNeeded();
     const fullPath = [...itemContext.itemPath, ...reference.path];
     const fullPathLabel = formatReferencePath(fullPath);
     const resolution = await resolveUuid(reference.normalizedUuid, resolutionCache);
@@ -389,15 +393,27 @@ function sortBrokenLinks(brokenLinks) {
   );
 }
 
-export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null, onPackScanned = null, resolutionCache = new Map(), includeUnverified = false } = {}) {
+export async function findBrokenLinksInPacks(packs, options = {}, progress = null) {
+  if (!game.user?.isGM) {
+    warn(t("Notifications.GmCheckLinks"));
+    return null;
+  }
+  if (progress) return scanPacks(packs, options, progress);
+  return withProgress(t("Progress.LinkCheck"), options, operation => scanPacks(packs, options, operation));
+}
+
+async function scanPacks(packs, { shouldScanDocument = null, onPackScanned = null, resolutionCache = new Map(), includeUnverified = false }, progress) {
   const brokenLinks = [];
 
-  for (const pack of packs ?? []) {
-    if (!pack?.getIndex || !packCanContainItems(pack)) continue;
+  const candidates = Array.from(packs ?? []).filter(packCanContainItems);
+  for (const [index, pack] of candidates.entries()) {
+    progress.setPackContext(index + 1, candidates.length, getPackTitle(pack));
+    await progress.checkpoint("Reading index");
 
     let documents = [];
     let degraded = false;
     try {
+      if (typeof pack.getIndex !== "function") throw new Error(t("Validation.SourcePackHasNoIndex"));
       documents = await getRawCompendiumIndex(pack, {
         linkAudit: true,
         onFallback: err => {
@@ -406,12 +422,14 @@ export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null,
         }
       });
     } catch (err) {
+      progress.check();
       console.warn(`MK-Compendiums | Could not load index data for link check in ${getPackTitle(pack)}.`, err);
       onPackScanned?.(pack, { failed: true, degraded: false });
       continue;
     }
 
-    for (const document of documents) {
+    for (const [position, document] of documents.entries()) {
+      await progress.checkpoint("Checking links", position, documents.length);
       const source = getDocumentSource(document);
       const documentId = documentIdOf(source) ?? documentIdOf(document);
       if (!source || !documentId) continue;
@@ -419,6 +437,7 @@ export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null,
 
       for (const itemContext of getItemContexts(pack, document, source, documentId)) {
         await collectBrokenLinksForItemContext({
+          progress,
           brokenLinks,
           resolutionCache,
           includeUnverified,
@@ -433,24 +452,39 @@ export async function findBrokenLinksInPacks(packs, { shouldScanDocument = null,
       }
     }
 
+    await progress.checkpoint("Checking links", documents.length, documents.length);
     onPackScanned?.(pack, { failed: false, degraded });
   }
 
+  progress.check();
   return sortBrokenLinks(brokenLinks);
 }
 
-export async function findBrokenLinksInWorld({ includeItems = true, includeActors = true, resolutionCache = new Map(), includeUnverified = false } = {}) {
+export async function findBrokenLinksInWorld(options = {}, progress = null) {
+  if (!game.user?.isGM) {
+    warn(t("Notifications.GmCheckWorld"));
+    return null;
+  }
+  if (progress) return scanWorld(options, progress);
+  return withProgress(t("Progress.LinkCheck"), options, operation => scanWorld(options, operation));
+}
+
+async function scanWorld({ includeItems = true, includeActors = true, resolutionCache = new Map(), includeUnverified = false }, progress) {
   const brokenLinks = [];
+  progress.context = "World";
+  progress.displayContext = t("Progress.World");
+  progress.check();
   const worldDocuments = [];
 
   if (includeItems) {
-    for (const document of collectionValues(game.items)) worldDocuments.push({ document, documentName: "Item", worldCollection: "World Items" });
+    for (const document of collectionValues(game.items)) worldDocuments.push({ document, documentName: "Item", worldCollection: t("Audit.WorldItems") });
   }
   if (includeActors) {
-    for (const document of collectionValues(game.actors)) worldDocuments.push({ document, documentName: "Actor", worldCollection: "World Actors" });
+    for (const document of collectionValues(game.actors)) worldDocuments.push({ document, documentName: "Actor", worldCollection: t("Audit.WorldActors") });
   }
 
-  for (const { document, documentName, worldCollection } of worldDocuments) {
+  for (const [position, { document, documentName, worldCollection }] of worldDocuments.entries()) {
+    await progress.checkpoint("Checking links", position, worldDocuments.length);
     const source = getDocumentSource(document);
     const documentId = documentIdOf(source) ?? documentIdOf(document);
     if (!source || !documentId) continue;
@@ -460,6 +494,7 @@ export async function findBrokenLinksInWorld({ includeItems = true, includeActor
 
     for (const itemContext of getWorldItemContexts(document, source, documentName)) {
       await collectBrokenLinksForItemContext({
+        progress,
         brokenLinks,
         resolutionCache,
         includeUnverified,
@@ -475,6 +510,7 @@ export async function findBrokenLinksInWorld({ includeItems = true, includeActor
     }
   }
 
+  await progress.checkpoint("Checking links", worldDocuments.length, worldDocuments.length);
   return sortBrokenLinks(brokenLinks);
 }
 
@@ -501,13 +537,13 @@ async function validateReplacementUuid(replacementUuid, { clear = false } = {}) 
   const normalizedReplacement = normalizeReferenceUuid(replacementUuid);
 
   if (!isPotentialCompendiumUuid(normalizedReplacement)) {
-    warn("Enter a valid compendium UUID, such as Compendium.package.pack.documentId.");
+    warn(t("Notifications.InvalidUUID"));
     return null;
   }
 
   const resolution = await resolveUuid(normalizedReplacement, new Map());
   if (!resolution.found) {
-    warn(`Replacement compendium UUID could not be resolved: ${normalizedReplacement}. ${resolution.reason}`);
+    warn(t("Notifications.ReplacementUnresolved", { normalizedReplacement, reason: resolution.reason }));
     return null;
   }
   return normalizedReplacement;
@@ -515,7 +551,7 @@ async function validateReplacementUuid(replacementUuid, { clear = false } = {}) 
 
 export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = false } = {}) {
   if (!game.user?.isGM) {
-    warn("Only the GM can fix compendium links.");
+    warn(t("Notifications.GmFixLinks"));
     return null;
   }
   if (!link || link.resolutionUnverified) return null;
@@ -523,7 +559,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
   const isWorld = link.sourceScope === "world";
   const pack = isWorld ? null : resolvePack(link.packId);
   if (!isWorld && !pack) {
-    warn("Compendium pack not found.");
+    warn(t("Notifications.CompendiumPackNotFound"));
     return null;
   }
 
@@ -536,7 +572,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
       : link.actorId ? game.actors?.get?.(link.actorId) : game.items?.get?.(link.documentId);
     const item = link.actorId ? parent?.items?.get?.(link.itemId) : parent;
     if (!item) {
-      warn("Source item not found.");
+      warn(t("Notifications.SourceItemNotFound"));
       return null;
     }
 
@@ -547,7 +583,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
     const currentValue = getValueAtPath(source, path);
     const nextValue = getFixedStringValue(currentValue, link, { replacementUuid: normalizedReplacement, clear });
     if (nextValue === currentValue) {
-      warn("The link or its field has changed. Re-run the link check before repairing it.");
+      warn(t("Notifications.StaleLink"));
       return null;
     }
 
@@ -564,7 +600,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
     }
 
     if (!updated) {
-      warn("Foundry did not apply the link repair.");
+      warn(t("Notifications.RepairNotApplied"));
       return null;
     }
 
@@ -574,7 +610,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
       ui.compendium?.render?.({ force: false });
     }
 
-    notifyInfo("Broken compendium UUID " + (clear ? "cleared" : "replaced") + " in " + link.sourceName + ".");
+    notifyInfo(t(clear ? "Audit.Cleared" : "Audit.Replaced", { name: link.sourceName }));
     return {
       ...(pack ? { packId: pack.collection } : { sourceScope: "world", itemId: link.itemId, actorId: link.actorId }),
       documentId: link.documentId,
@@ -583,7 +619,7 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
       cleared: clear
     };
   } catch (err) {
-    error("Failed to fix broken compendium UUID.", err);
+    error(t("Notifications.RepairFailed"), err);
     return null;
   }
 }
@@ -591,36 +627,40 @@ export async function applyBrokenLinkFix(link, { replacementUuid = "", clear = f
 export function getBrokenLinkFixDialogContent(link) {
   const assignedActor = link.actorName
     ? `${link.actorName}${link.actorType ? ` (${link.actorType})` : ""}`
-    : "None - standalone item";
-  const sourceLabel = link.sourceScope === "world" ? "Source" : "Pack";
+    : t("Audit.NoneStandaloneItem");
+  const sourceLabel = link.sourceScope === "world" ? t("Common.Source") : t("Common.Pack");
 
   return `
     <form class="mkcm-broken-link-form">
-      <p><strong>Item:</strong> ${escapeHtml(link.itemName ?? link.sourceName)}${link.itemType ? ` (${escapeHtml(link.itemType)})` : ""}</p>
-      <p><strong>Assigned Actor:</strong> ${escapeHtml(assignedActor)}</p>
-      <p><strong>${sourceLabel}:</strong> ${escapeHtml(link.packTitle)}</p>
-      <p><strong>Source UUID:</strong> <code>${escapeHtml(link.sourceUuid)}</code></p>
-      <p><strong>Field:</strong> <code>${escapeHtml(link.pathLabel)}</code></p>
-      <p><strong>Broken compendium UUID:</strong> <code>${escapeHtml(link.normalizedUuid)}</code></p>
+      <p><strong>${th("Audit.Item")}</strong> ${escapeHtml(link.itemName ?? link.sourceName)}${link.itemType ? ` (${escapeHtml(link.itemType)})` : ""}</p>
+      <p><strong>${th("Audit.AssignedActor")}</strong> ${escapeHtml(assignedActor)}</p>
+      <p><strong>${escapeHtml(sourceLabel)}:</strong> ${escapeHtml(link.packTitle)}</p>
+      <p><strong>${th("Audit.SourceUUID")}</strong> <code>${escapeHtml(link.sourceUuid)}</code></p>
+      <p><strong>${th("Audit.Field")}</strong> <code>${escapeHtml(link.pathLabel)}</code></p>
+      <p><strong>${th("Audit.BrokenCompendiumUUID")}</strong> <code>${escapeHtml(link.normalizedUuid)}</code></p>
       <div class="form-group">
-        <label>Replacement compendium UUID</label>
+        <label>${th("Audit.ReplacementCompendiumUUID")}</label>
         <input type="text" name="replacementUuid" value="" placeholder="Compendium.package.pack.documentId" autocomplete="off" />
       </div>
       <div class="form-group">
-        <label><input type="checkbox" name="clearLink" /> Clear the broken link instead of replacing it</label>
+        <label><input type="checkbox" name="clearLink" /> ${th("Audit.ClearLink")}</label>
       </div>
-      <p class="notes">Replacement UUIDs are resolved before any update is written. Locked compendiums must be unlocked explicitly before using the fixer.</p>
+      <p class="notes">${th("Audit.RepairHelp")}</p>
     </form>
   `;
 }
 
 export async function openBrokenLinkFixDialog(link) {
+  if (!game.user?.isGM) {
+    warn(t("Notifications.GmFixLinks"));
+    return null;
+  }
   if (!link) return null;
 
   const formResult = await waitFormDialog({
-    title: "Fix Broken Compendium UUID",
+    title: t("Audit.FixBrokenCompendiumUUID"),
     content: getBrokenLinkFixDialogContent(link),
-    submitLabel: "Apply Fix",
+    submitLabel: t("Audit.ApplyFix"),
     submitIcon: "fa-solid fa-wrench",
     getResult: form => {
       if (!form) return null;

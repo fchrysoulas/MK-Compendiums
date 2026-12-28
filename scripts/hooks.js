@@ -1,28 +1,63 @@
+import { t } from "./i18n.js";
 import { MODULE_ID } from './constants.js';
-import { getPackIdFromContextElement, optionAlreadyRegistered } from './utils.js';
-import { openCompendiumBrowser, openCompendiumBrowserFromControl, refreshCompendiumBrowserAfterImport } from './browser.js';
+import { getFolderIdFromContextElement, getPackIdFromContextElement, optionAlreadyRegistered } from './utils.js';
+import { exportCompendiumDirectoryFolderToJson } from './exporter.js';
+import { openCompendiumDirectoryFolderImportDialog } from './importer.js';
+import { openCompendiumBrowser, openCompendiumBrowserFromControl, queueCompendiumBrowserRefresh, refreshCompendiumBrowserAfterImport } from './browser.js';
+
+// v13 calls callback(target); v14 calls onClick(event, target).
+function addContextAction(options, label, icon, visible, callback) {
+  if (optionAlreadyRegistered(options, label)) return;
+  options.push({
+    name: label, label, icon: `<i class="fas ${icon}"></i>`,
+    condition: visible, visible, callback,
+    onClick: (_event, target) => callback(target)
+  });
+}
+
+function directoryFolderRow(target) {
+  const element = target?.[0] ?? target;
+  const row = element?.closest?.("[data-folder-id], [data-folder], li.folder, .folder") ?? element;
+  const folder = game.folders?.get?.(getFolderIdFromContextElement(row));
+  return ["Compendium", "CompendiumCollection"].includes(folder?.type ?? folder?._source?.type) ? row : null;
+}
+
+function addDirectoryTransfers(app, options) {
+  if (!game.user?.isGM) return;
+  // The folder hook also fires for world document directories and open packs.
+  if (app !== ui.compendium && app?.constructor?.tabName !== "compendium" && app?.constructor?.name !== "CompendiumDirectory") return;
+  const visible = target => game.user?.isGM && !!directoryFolderRow(target);
+  const transfer = action => target => {
+    const row = game.user?.isGM && directoryFolderRow(target);
+    return row ? action(row) : null;
+  };
+  addContextAction(options, t("Browser.ExportCompendiumFolderToJSON"), "fa-file-export", visible, transfer(exportCompendiumDirectoryFolderToJson));
+  addContextAction(options, t("Browser.ImportJSONIntoCompendiumFolder"), "fa-file-import", visible, transfer(openCompendiumDirectoryFolderImportDialog));
+}
 
 export function registerCompendiumContextMenu() {
   Hooks.on(`${MODULE_ID}.importPack`, pack => refreshCompendiumBrowserAfterImport(pack));
-  Hooks.on("getCompendiumDirectoryEntryContext", (_html, options) => {
-    if (!optionAlreadyRegistered(options, "Open MK Compendium Browser")) {
-      options.push({
-        name: "Open MK Compendium Browser",
-        icon: '<i class="fas fa-search"></i>',
-        condition: () => true,
-        callback: li => {
-          const packId = getPackIdFromContextElement(li);
-          return openCompendiumBrowser({ packId });
-        }
-      });
-    }
-  });
+  // Foundry v13/v14 emit this for pack content changes on every connected client.
+  Hooks.on("updateCompendium", pack => queueCompendiumBrowserRefresh(pack));
+  const folderChanged = (folder, options) => {
+    const pack = folder?.pack ?? options?.pack ?? folder?.compendium;
+    if (pack) queueCompendiumBrowserRefresh(pack);
+  };
+  Hooks.on("createFolder", folderChanged);
+  Hooks.on("updateFolder", (folder, _changes, options) => folderChanged(folder, options));
+  Hooks.on("deleteFolder", folderChanged);
+  Hooks.on("getFolderContextOptions", addDirectoryTransfers);
+  Hooks.on("getCompendiumDirectoryFolderContext", (_html, options) => addDirectoryTransfers(ui.compendium, options));
+  const addBrowser = (_app, options) => addContextAction(options, t("Browser.OpenMKCompendiumBrowser"), "fa-search",
+    () => true, li => openCompendiumBrowser({ packId: getPackIdFromContextElement(li) }));
+  Hooks.on("getCompendiumContextOptions", addBrowser);
+  Hooks.on("getCompendiumDirectoryEntryContext", addBrowser);
 }
 
 function getBrowserSceneTool(order = 0) {
   return {
     name: `${MODULE_ID}-browser`,
-    title: "MK Compendium Browser",
+    title: t("Browser.Title"),
     icon: "fa-solid fa-search",
     order,
     button: true,
