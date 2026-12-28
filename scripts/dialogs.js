@@ -1,3 +1,5 @@
+import { t, th } from "./i18n.js";
+
 function getDialogV2() {
   return foundry?.applications?.api?.DialogV2 ?? null;
 }
@@ -13,10 +15,10 @@ function getDialogV2Content(content) {
 }
 
 export async function confirmDialog({
-  title = "Confirm",
-  content = "<p>Continue?</p>",
-  yesLabel = "Yes",
-  noLabel = "Cancel",
+  title = t("Common.Confirm"),
+  content = `<p>${th("Common.ContinueQuestion")}</p>`,
+  yesLabel = t("Common.Yes"),
+  noLabel = t("Common.Cancel"),
   yesIcon = "fa-solid fa-check",
   noIcon = "fa-solid fa-xmark",
   defaultYes = false,
@@ -60,7 +62,7 @@ export async function confirmDialog({
 export async function waitFormDialog({
   title,
   content,
-  submitLabel = "Submit",
+  submitLabel = t("Common.Submit"),
   submitIcon = "fa-solid fa-check",
   getResult,
   modal = true
@@ -85,9 +87,11 @@ export async function waitFormDialog({
         },
         {
           action: "cancel",
-          label: "Cancel",
+          label: t("Common.Cancel"),
           icon: "fa-solid fa-xmark",
-          callback: async () => null
+          type: "button",
+          // DialogV2 substitutes the action name for nullish callback results.
+          callback: async () => false
         }
       ]
     });
@@ -119,7 +123,7 @@ export async function waitFormDialog({
         },
         cancel: {
           icon: '<i class="fas fa-times"></i>',
-          label: "Cancel",
+          label: t("Common.Cancel"),
           callback: () => finish(null)
         }
       },

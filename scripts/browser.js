@@ -1,117 +1,75 @@
+import { t } from "./i18n.js";
 import {
   collectPackFolderTree,
+  collectionValues,
+  documentIdOf,
   error,
-  escapeHtml,
-  getBrowserFolderRows,
   getBrowserPackIndex,
-  getBrowserPackMeta,
-  getExportablePacks,
+  getFolderName,
   getFolderPathForBrowser,
-  getPackPackageName,
   getPackTitle,
+  isBrowsablePack,
   normalizeFolderReference,
   readBrowserStateFromForm,
+  resolveFolderInPack,
   resolvePack,
   runWithConcurrency,
   warn
 } from './utils.js';
-import { confirmExportAction, exportPackToJson } from './exporter.js';
+import { confirmExportAction, exportPackFolderToJson, exportPackToJson } from './exporter.js';
 import { openImportDialog } from './importer.js';
-import { findBrokenLinksInPacks, findBrokenLinksInWorld } from './link-checker.js';
-import { getModuleVersion } from './constants.js';
+import { openComparisonDialog } from "./comparison-dialog.js";
+import { isArchiveFolder } from "./duplicate-finder.js";
+import { ResultsWindow } from "./results-window.js";
+import { openManagement, refreshManagement } from "./management.js";
+import { MODULE_ID, getModuleVersion } from './constants.js';
+import { compileBrowserSearch } from './browser-search.js';
+import * as presentation from './browser-view.js';
 
-function getBrowserWindowTitle() { return `MK Compendium Browser v${getModuleVersion()}`; }
-const FoundryApplicationV2 = foundry.applications?.api?.ApplicationV2;
+function getBrowserWindowTitle() { return t("Browser.WindowTitle", { version: getModuleVersion() }); }
+const PACK_REFRESH_DELAY_MS = 100;
+const DEFAULT_FILTERS = {
+  query: "", searchScope: "all", documentName: "", entryType: "",
+  packageName: "", packId: "", folderId: ""
+};
 
-if (!FoundryApplicationV2) throw new Error("MK-Compendiums requires Foundry VTT v13+ with ApplicationV2 support.");
-
-export class MkCompendiumBrowser extends FoundryApplicationV2 {
+export class MkCompendiumBrowser extends ResultsWindow {
   static DEFAULT_OPTIONS = {
     id: "mk-compendiums-browser",
     classes: ["mk-compendiums-browser"],
-    window: { title: "MK Compendium Browser", icon: "fa-solid fa-book", resizable: true },
+    window: { title: `${MODULE_ID}.Browser.Title`, icon: "fa-solid fa-book", resizable: true },
     position: { width: 980, height: 720 }
   };
 
   constructor(options = {}) {
     super(options);
     this._browserState = {
-      query: "",
-      documentName: "",
-      entryType: "",
+      ...DEFAULT_FILTERS,
+      packId: typeof options.packId === "string" ? options.packId : "",
+      folderId: typeof options.folderId === "string" ? options.folderId : "",
       availableEntryTypes: [],
-      packageName: "",
-      packId: options.packId ?? "",
-      folderId: options.folderId ?? "",
       results: [],
+      page: 1,
       resultsView: "list",
-      linkAuditActive: false,
-      linkResults: [],
       searched: false,
       loading: false,
-      message: "Select a pack to browse, or search across all compendiums."
+      message: t("Browser.InitialMessage")
     };
     this.indexCache = new Map();
     this._indexCacheVersions = new Map();
     this._searchRequest = 0;
+    this._searchedPackIds = new Set();
+    this._refreshTimer = null;
+    this._refreshPending = false;
     this._sidebarScrollTop = 0;
-    this._listenerController = null;
-    this._busyActions = new Set();
     this._searchFailurePacks = new Set();
-    this._degradedIndexPacks = new Set();
   }
 
-  get browserState() { return this._browserState; }
-  get canManageCompendiums() { return game.user?.isGM === true; }
   get title() { return getBrowserWindowTitle(); }
-
-  async _renderHTML(_context, _options) { return this.buildHtml(); }
-
-  _getRenderContentElement(content) {
-    if (content instanceof Element) return content;
-    if (Array.isArray(content) && content[0] instanceof Element) return content[0];
-    if (content?.[0] instanceof Element) return content[0];
-    if (content?.element instanceof Element) return content.element;
-    if (content?.element?.[0] instanceof Element) return content.element[0];
-    if (this.element instanceof Element) return this.element;
-    if (this.element?.[0] instanceof Element) return this.element[0];
-    return null;
-  }
-
-  _replaceHTML(result, content, _options) {
-    const html = typeof result === "string" ? result : String(result ?? "");
-    const template = document.createElement("template");
-    template.innerHTML = html.trim();
-    const target = this._getRenderContentElement(content);
-    if (!target) {
-      error("Could not resolve MK Compendium Browser render target.");
-      return;
-    }
-    const nodes = Array.from(template.content.childNodes);
-    if (typeof target.replaceChildren === "function") target.replaceChildren(...nodes);
-    else {
-      while (target.firstChild) target.removeChild(target.firstChild);
-      for (const node of nodes) target.appendChild(node);
-    }
-    this.activateBrowserListeners(target);
-  }
-
-  get packs() { return getExportablePacks(); }
-  get packMetas() { return this.packs.map(getBrowserPackMeta); }
-
-  get filteredPackMetas() {
-    return this.packMetas.filter(pack => {
-      if (this.browserState.documentName && pack.documentName !== this.browserState.documentName) return false;
-      if (this.browserState.packageName && pack.packageName !== this.browserState.packageName) return false;
-      return true;
-    });
-  }
 
   get documentNames() { return Array.from(new Set(this.packMetas.map(pack => pack.documentName).filter(Boolean))).sort(); }
   get packageNames() { return Array.from(new Set(this.packMetas.map(pack => pack.packageName).filter(Boolean))).sort(); }
   get entryTypes() { return Array.from(this.browserState.availableEntryTypes ?? []); }
-
-  getPackCacheKey(pack) { return pack?.collection ?? pack?.metadata?.id ?? pack?.metadata?.name ?? ""; }
 
   invalidatePackCache(pack) {
     const packId = this.getPackCacheKey(pack);
@@ -121,148 +79,184 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
     this._indexCacheVersions.set(packId, (this._indexCacheVersions.get(packId) ?? 0) + 1);
   }
 
-  async refreshAfterPackImport(pack) {
-    this.invalidatePackCache(pack);
-    if (!this.browserState.searched) return;
-    const render = this.rendered === true;
-    if (this.browserState.linkAuditActive) return this.runBrokenLinkCheck({ render });
-    if (this.getCandidatePacks().some(candidate => this.getPackCacheKey(candidate) === this.getPackCacheKey(pack))) {
-      return this.runSearch({ render });
+  beginSearch(packs, refresh) {
+    clearTimeout(this._refreshTimer);
+    this._refreshTimer = null;
+    this._refreshPending = false;
+    this._searchedPackIds = new Set(packs.map(pack => this.getPackCacheKey(pack)));
+    if (!refresh) this.browserState.page = 1;
+    return ++this._searchRequest;
+  }
+
+  packChanged(pack, { immediate = false } = {}) {
+    const id = this.getPackCacheKey(pack);
+    if (!id) return;
+    // Invalidate immediately: an older index may resolve during the debounce window.
+    this.invalidatePackCache(id);
+    const state = this.browserState;
+    const current = resolvePack(id);
+    const visible = isBrowsablePack(current);
+    const wasSearched = this._searchedPackIds.has(id);
+    if (!visible && !wasSearched) return;
+    if (!state.searched && state.packId !== id) return;
+    if (state.searched && !wasSearched && !this.matchesPackFilters(current)) return;
+
+    ++this._searchRequest;
+    this._refreshPending = true;
+    clearTimeout(this._refreshTimer);
+    if (immediate) return this.refreshChangedPacks();
+    this._refreshTimer = setTimeout(() => {
+      // Leave closed windows dirty until their next explicit open.
+      if (this.rendered) return this.refreshChangedPacks();
+    }, PACK_REFRESH_DELAY_MS);
+  }
+
+  async refreshChangedPacks({ opening = false } = {}) {
+    if (!this._refreshPending) return;
+    this._refreshPending = false;
+    const state = this.browserState;
+    try {
+      if (state.folderId) {
+        const pack = resolvePack(state.packId);
+        if (!isBrowsablePack(pack) || !resolveFolderInPack(pack, state.folderId)) state.folderId = "";
+      }
+      if (!state.searched) {
+        if (opening || this.rendered) await this.render({ force: opening, packRefresh: true });
+        return;
+      }
+      const options = { render: opening || this.rendered, refresh: true };
+      await this.runSearch(options);
+    } catch (err) {
+      error(t("Notifications.RefreshFailed"), err);
     }
+  }
+
+  refreshAfterPackImport(pack) {
+    return this.packChanged(pack, { immediate: true });
   }
 
   notePackSearchFailure(pack, err) {
     const packKey = this.getPackCacheKey(pack) || getPackTitle(pack);
     if (!this._searchFailurePacks.has(packKey)) {
       this._searchFailurePacks.add(packKey);
-      warn(`Could not search compendium "${getPackTitle(pack)}". Check the console for details.`);
+      warn(t("Notifications.PackSearchFailed", { pack: getPackTitle(pack) }));
     }
     console.warn(err);
   }
 
-  noteDeepIndexFallback(pack, err) {
-    const packKey = this.getPackCacheKey(pack) || getPackTitle(pack);
-    this._degradedIndexPacks.add(packKey);
-    console.warn(`MK-Compendiums | Deep index fields were rejected by "${getPackTitle(pack)}". Falling back to the basic index; description matches may be incomplete.`, err);
+  async getIndexForPack(pack, options) {
+    return (await this.getPackIndexResult(pack, options)).entries;
   }
 
-  async getIndexForPack(pack, { force = false, deep = false } = {}) {
+  async getPackIndexResult(pack, { force = false, deep = false } = {}) {
     const packId = this.getPackCacheKey(pack);
-    if (!packId) return [];
+    if (!packId) return { entries: [], degraded: false };
     const cacheKey = `${packId}:${deep ? "deep" : "basic"}`;
     if (force) this.invalidatePackCache(pack);
     if (this.indexCache.has(cacheKey)) return this.indexCache.get(cacheKey);
 
     const version = this._indexCacheVersions.get(packId) ?? 0;
+    const requestId = this._searchRequest;
+    let degraded = false;
+    let fallbackError;
     const entries = await getBrowserPackIndex(pack, {
       force,
       deep,
-      onFallback: deep ? err => this.noteDeepIndexFallback(pack, err) : null
+      onFallback: deep ? err => {
+        degraded = true;
+        fallbackError = err;
+      } : null
     });
-    if (version === (this._indexCacheVersions.get(packId) ?? 0)) this.indexCache.set(cacheKey, entries);
-    return entries;
+    const result = { entries, degraded };
+    if (requestId === this._searchRequest && version === (this._indexCacheVersions.get(packId) ?? 0) && isBrowsablePack(pack)) {
+      this.indexCache.set(cacheKey, result);
+      if (degraded) console.warn(`MK-Compendiums | "${getPackTitle(pack)}" returned a basic index; description matches may be incomplete.`, fallbackError);
+    }
+    return result;
   }
 
-  getCandidatePacks() {
-    let packs = this.packs;
-    if (this.browserState.packId) packs = packs.filter(pack => this.getPackCacheKey(pack) === this.browserState.packId);
-    if (this.browserState.documentName) packs = packs.filter(pack => (pack.documentName ?? pack.metadata?.type) === this.browserState.documentName);
-    if (this.browserState.packageName) packs = packs.filter(pack => getPackPackageName(pack) === this.browserState.packageName);
-    return packs;
-  }
-
-  getCandidateItemSourcePacks() {
-    return this.getCandidatePacks().filter(pack => ["Item", "Actor"].includes(pack.documentName ?? pack.metadata?.type));
-  }
-
-  canIncludeWorldItemSources() {
-    return !this.browserState.documentName || ["Item", "Actor"].includes(this.browserState.documentName);
-  }
-
-  getWorldItemSourceOptions() {
-    if (!this.canIncludeWorldItemSources()) return { includeWorld: false, includeItems: false, includeActors: false };
-    return {
-      includeWorld: true,
-      includeItems: !this.browserState.documentName || this.browserState.documentName === "Item",
-      includeActors: !this.browserState.documentName || this.browserState.documentName === "Actor"
-    };
-  }
-
-  async runSearch({ render = true, force = false } = {}) {
-    const requestId = ++this._searchRequest;
-    this.browserState.linkAuditActive = false;
-    this.browserState.linkResults = [];
+  async runSearch({ render = true, force = false, refresh = false } = {}) {
+    const packs = this.getCandidatePacks();
+    const requestId = this.beginSearch(packs, refresh);
     this.browserState.results = [];
     this.browserState.loading = true;
     this.browserState.searched = true;
-    this.browserState.message = "Searching compendium entries...";
-    this._degradedIndexPacks.clear();
+    this.browserState.message = t("Browser.SearchingCompendiumEntries");
 
-    if (render) await this.render(true);
+    if (render && (!refresh || !this.rendered)) await this.render(true);
+    if (requestId !== this._searchRequest) return;
 
     try {
-      const query = (this.browserState.query ?? "").toLocaleLowerCase();
-      const deep = Boolean(query);
+      const search = compileBrowserSearch(this.browserState);
       const results = [];
       const availableEntryTypes = new Set();
       let failedPacks = 0;
-      const packs = this.getCandidatePacks();
-
+      let degradedPacks = 0;
       const packResults = await runWithConcurrency(packs, async pack => {
+        if (requestId !== this._searchRequest || !isBrowsablePack(pack)) return null;
         try {
-          const entries = await this.getIndexForPack(pack, { force, deep });
-          this._searchFailurePacks.delete(this.getPackCacheKey(pack));
-          return { pack, entries, failed: false };
+          const index = await this.getPackIndexResult(pack, { force, deep: search.deep });
+          if (requestId === this._searchRequest) this._searchFailurePacks.delete(this.getPackCacheKey(pack));
+          return { pack, ...index, failed: false };
         } catch (err) {
-          this.notePackSearchFailure(pack, err);
+          if (requestId === this._searchRequest) this.notePackSearchFailure(pack, err);
           return { pack, entries: [], failed: true };
         }
       });
 
-      for (const { pack, entries, failed } of packResults) {
+      if (requestId !== this._searchRequest) return;
+      for (const result of packResults) {
+        if (!result || !isBrowsablePack(result.pack) || resolvePack(this.getPackCacheKey(result.pack)) !== result.pack) continue;
+        const { pack, entries, failed } = result;
         if (failed) {
           failedPacks += 1;
           continue;
         }
+        if (result.degraded) degradedPacks += 1;
         const folderFilter = this.browserState.packId && this.browserState.folderId
           ? collectPackFolderTree(pack, this.browserState.folderId)
           : null;
 
+        const archived = new Set(collectionValues(pack.folders).filter(isArchiveFolder).map(documentIdOf));
         for (const entry of entries) {
+          if (!folderFilter && archived.has(normalizeFolderReference(entry.folder))) continue;
           if (entry.type) availableEntryTypes.add(entry.type);
           if (this.browserState.entryType && entry.type !== this.browserState.entryType) continue;
           if (folderFilter && !folderFilter.has(normalizeFolderReference(entry.folder))) continue;
-          if (query) {
-            const haystack = `${entry.name} ${entry.type} ${entry.packTitle} ${entry.packageName} ${getFolderPathForBrowser(pack, entry.folder)}`.toLocaleLowerCase();
-            if (!haystack.includes(query) && !(entry.descriptionSearchText ?? "").includes(query)) continue;
-          }
-          results.push({ ...entry, folderPath: getFolderPathForBrowser(pack, entry.folder) });
+          if (result.degraded && search.needsFullIndex) continue;
+          const folderPath = search.needsFolderPath ? getFolderPathForBrowser(pack, entry.folder) : null;
+          if (!search.matches(entry, folderPath)) continue;
+          results.push({ ...entry, folderPath: folderPath ?? getFolderPathForBrowser(pack, entry.folder) });
         }
       }
-
-      if (requestId !== this._searchRequest) return;
 
       results.sort((a, b) => a.name.localeCompare(b.name) || a.packTitle.localeCompare(b.packTitle));
       this.browserState.availableEntryTypes = Array.from(availableEntryTypes).sort();
       this.browserState.results = results;
 
       const notes = [];
-      if (failedPacks) notes.push(`${failedPacks} pack(s) could not be searched.`);
-      if (deep && this._degradedIndexPacks.size) notes.push(`${this._degradedIndexPacks.size} pack(s) used a basic index; description matches may be incomplete.`);
-      const suffix = notes.length ? ` ${notes.join(" ")}` : "";
-      this.browserState.message = results.length
-        ? `${results.length} result(s).${suffix}`
-        : `No matching compendium entries found.${suffix}`;
+      if (this.browserState.entryType && !availableEntryTypes.has(this.browserState.entryType)) {
+        notes.push(t("Browser.UnavailableEntryType"));
+      }
+      if (failedPacks) notes.push(t("Browser.FailedSearch", { count: failedPacks }));
+      if (degradedPacks) notes.push(search.needsFullIndex
+        ? t("Browser.MissingDescriptions", { count: degradedPacks })
+        : t("Browser.BasicIndex", { count: degradedPacks }));
+      const summary = results.length
+        ? t("Browser.ResultCount", { count: results.length })
+        : t("Browser.NoMatchingCompendiumEntriesFound");
+      this.browserState.message = [summary, ...notes].join(" ");
     } catch (err) {
       if (requestId !== this._searchRequest) return;
       this.browserState.availableEntryTypes = [];
       this.browserState.results = [];
-      this.browserState.message = "Search failed. Check the console for details.";
-      error("Compendium browser search failed.", err);
+      this.browserState.message = t("Browser.SearchFailed");
+      error(t("Notifications.SearchFailed"), err);
     } finally {
       if (requestId === this._searchRequest) {
         this.browserState.loading = false;
-        if (render) await this.render(true);
+        this.browserState.page = this.resultPage.page;
+        if (render && this.rendered) await this.render({ force: false, packRefresh: refresh });
       }
     }
   }
@@ -279,235 +273,22 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
     sidebar.addEventListener("scroll", () => { this._sidebarScrollTop = sidebar.scrollTop ?? 0; }, listenerOptions);
   }
 
-  async runBrokenLinkCheck({ render = true } = {}) {
-    if (!this.canManageCompendiums) {
-      warn("Only the GM can check compendium links.");
-      return;
-    }
+  buildFiltersHtml() { return presentation.buildFiltersHtml(this); }
+  buildPackFolderTreeHtml(pack) { return presentation.buildPackFolderTreeHtml(this, pack); }
+  buildPackListHtml() { return presentation.buildPackListHtml(this); }
+  buildHtml() { return presentation.buildHtml(this); }
 
-    const requestId = ++this._searchRequest;
-    const packs = this.getCandidateItemSourcePacks();
-    const worldOptions = this.getWorldItemSourceOptions();
-    const includeWorld = worldOptions.includeWorld;
-    const folderFilters = new Map();
-
-    if (this.browserState.packId && this.browserState.folderId) {
-      for (const pack of packs) folderFilters.set(this.getPackCacheKey(pack), collectPackFolderTree(pack, this.browserState.folderId));
-    }
-
-    this.browserState.linkAuditActive = true;
-    this.browserState.linkResults = [];
-    this.browserState.results = [];
-    this.browserState.loading = true;
-    this.browserState.searched = true;
-    this.browserState.message = packs.length || includeWorld
-      ? `Checking item compendium UUID links in ${packs.length} pack(s)${includeWorld ? " and world item data" : ""}...`
-      : "No matching Item or Actor compendium packs or world items to check.";
-
-    if (render) await this.render(true);
-    if (!packs.length && !includeWorld) {
-      this.browserState.loading = false;
-      if (render) await this.render(true);
-      return;
-    }
-
-    try {
-      let failedPacks = 0;
-      let degradedPacks = 0;
-      const resolutionCache = new Map();
-      const compendiumLinkResults = await findBrokenLinksInPacks(packs, {
-        shouldScanDocument: (_document, source, pack) => {
-          const folderFilter = folderFilters.get(this.getPackCacheKey(pack));
-          return !folderFilter || folderFilter.has(normalizeFolderReference(source?.folder));
-        },
-        onPackScanned: (_pack, result) => {
-          if (result?.failed) failedPacks += 1;
-          else if (result?.degraded) degradedPacks += 1;
-        },
-        includeUnverified: true,
-        resolutionCache
-      });
-      const worldLinkResults = includeWorld ? await findBrokenLinksInWorld({
-        includeItems: worldOptions.includeItems,
-        includeActors: worldOptions.includeActors,
-        includeUnverified: true,
-        resolutionCache
-      }) : [];
-      const linkResults = [...compendiumLinkResults, ...worldLinkResults].sort((a, b) =>
-        (a.sourceScope ?? "").localeCompare(b.sourceScope ?? "")
-        || (a.packTitle ?? "").localeCompare(b.packTitle ?? "")
-        || (a.sourceName ?? "").localeCompare(b.sourceName ?? "")
-        || (a.pathLabel ?? "").localeCompare(b.pathLabel ?? "")
-        || (a.normalizedUuid ?? "").localeCompare(b.normalizedUuid ?? "")
-      );
-
-      if (requestId !== this._searchRequest) return;
-      this.browserState.linkResults = linkResults;
-      const unverified = linkResults.filter(link => link.resolutionUnverified).length;
-      const broken = linkResults.length - unverified;
-      const auditNotes = [
-        unverified ? `${unverified} link(s) could not be verified.` : "",
-        failedPacks ? `${failedPacks} pack(s) could not be checked.` : "",
-        degradedPacks ? `${degradedPacks} source pack(s) returned only a basic index; the audit may be incomplete.` : ""
-      ].filter(Boolean).join(" ");
-      this.browserState.message = broken
-        ? `${broken} broken item compendium UUID link(s) found.${auditNotes ? ` ${auditNotes}` : ""}`
-        : auditNotes
-          ? `No broken item compendium UUID links found. ${auditNotes}`
-          : "No broken item compendium UUID links found in matching compendiums or world items.";
-    } catch (err) {
-      if (requestId !== this._searchRequest) return;
-      this.browserState.linkResults = [];
-      this.browserState.message = "Broken link check failed. Check the console for details.";
-      error("Broken item compendium link check failed.", err);
-    } finally {
-      if (requestId === this._searchRequest) {
-        this.browserState.loading = false;
-        if (render) await this.render(true);
-      }
-    }
-  }
-
-  buildFiltersHtml() {
-    const documentOptions = this.documentNames.map(name => `<option value="${escapeHtml(name)}" ${this.browserState.documentName === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
-    const packageOptions = this.packageNames.map(name => `<option value="${escapeHtml(name)}" ${this.browserState.packageName === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
-    const entryTypeOptions = this.entryTypes.map(name => `<option value="${escapeHtml(name)}" ${this.browserState.entryType === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
-    return `
-      <form class="mkcm-browser-filters">
-        <div class="mkcm-browser-search-row">
-          <select name="documentName" aria-label="Document type" title="Filter by document type"><option value="">All documents</option>${documentOptions}</select>
-          <select name="entryType" aria-label="Entry type" title="Filter by entry type"><option value="">All entry types</option>${entryTypeOptions}</select>
-          <select name="packageName" aria-label="Package" title="Filter by package"><option value="">All packages</option>${packageOptions}</select>
-          <input type="search" name="query" value="${escapeHtml(this.browserState.query)}" placeholder="Search names, descriptions, packs, folders..." autocomplete="off" />
-          <div class="mkcm-browser-search-actions">
-            <button type="button" data-action="search"><i class="fas fa-search"></i> Search</button>
-            ${this.canManageCompendiums ? '<button type="button" data-action="check-links" title="Check item data in matching Item/Actor compendiums and world items for broken compendium UUID links"><i class="fas fa-unlink"></i> Check Links</button>' : ""}
-          </div>
-        </div>
-      </form>`;
-  }
-
-  buildPackFolderTreeHtml(packMeta) {
-    if (!packMeta?.id || this.browserState.packId !== packMeta.id) return "";
-    const pack = resolvePack(packMeta.id);
-    if (!pack) return "";
-    const rows = getBrowserFolderRows(pack);
-    if (!rows.length) return '<div class="mkcm-pack-folder-tree"><div class="mkcm-empty mkcm-tree-empty">No internal folders.</div></div>';
-    return `<div class="mkcm-pack-folder-tree" data-pack-id="${escapeHtml(packMeta.id)}">
-      ${rows.map(folder => `<div class="mkcm-folder-row-wrap ${this.browserState.folderId === folder.id ? "active" : ""}" data-pack-id="${escapeHtml(packMeta.id)}" data-folder-id="${escapeHtml(folder.id)}" style="--mkcm-folder-depth:${folder.depth};${folder.color ? `--mkcm-folder-color:${escapeHtml(folder.color)};` : ""}">
-        <button type="button" class="mkcm-folder-main" data-action="select-folder" title="Browse this folder"><span><i class="fas fa-folder mkcm-folder-icon"></i> ${escapeHtml(folder.name)}</span></button>
-      </div>`).join("")}</div>`;
-  }
-
-  buildPackListHtml() {
-    const packs = this.filteredPackMetas;
-    if (!packs.length) return '<div class="mkcm-empty">No matching compendium packs.</div>';
-    return packs.map(pack => `<div class="mkcm-pack-block ${this.browserState.packId === pack.id ? "active" : ""}" data-pack-id="${escapeHtml(pack.id)}">
-      <div class="mkcm-pack-row ${this.browserState.packId === pack.id && !this.browserState.folderId ? "active" : ""}">
-        <button type="button" class="mkcm-pack-main" data-action="select-pack" title="Browse this pack">
-          <span class="mkcm-pack-title"><i class="fas fa-book"></i> ${escapeHtml(pack.title)}</span>
-        </button>
-        <div class="mkcm-row-tools">
-          <button type="button" data-action="view-pack" title="Open this compendium"><i class="fas fa-eye"></i></button>
-          ${this.canManageCompendiums ? `<button type="button" data-action="export-pack" title="Export this pack"><i class="fas fa-file-export"></i></button><button type="button" data-action="import-pack" title="Import JSON into this pack"><i class="fas fa-file-import"></i></button>` : ""}
-        </div>
-      </div>${this.buildPackFolderTreeHtml(pack)}</div>`).join("");
-  }
-
-  buildResultsHtml() {
-    if (this.browserState.linkAuditActive && this.canManageCompendiums) return this.buildBrokenLinkResultsHtml();
-    if (this.browserState.loading) return '<div class="mkcm-loading"><i class="fas fa-spinner fa-spin"></i> Loading compendium indexes...</div>';
-    if (!this.browserState.searched || !this.browserState.results.length) return `<div class="mkcm-empty">${escapeHtml(this.browserState.message)}</div>`;
-    return this.browserState.results.map(entry => `<div class="mkcm-result-row" draggable="true" data-pack-id="${escapeHtml(entry.packId)}" data-entry-id="${escapeHtml(entry.id)}" data-document-name="${escapeHtml(entry.documentName)}">
-      <div class="mkcm-result-image"><img class="mkcm-result-img" src="${escapeHtml(entry.img)}" alt="" /></div>
-      <div class="mkcm-result-main"><div class="mkcm-result-title">${escapeHtml(entry.name)}</div><div class="mkcm-result-meta">${escapeHtml(entry.type)} · ${escapeHtml(entry.packTitle)}${entry.folderPath ? ` · ${escapeHtml(entry.folderPath)}` : ""}</div></div>
-    </div>`).join("");
-  }
-
-  buildBrokenLinkResultsHtml() {
-    if (this.browserState.loading) return '<div class="mkcm-loading"><i class="fas fa-spinner fa-spin"></i> Checking item compendium UUID links in compendiums and world items...</div>';
-    if (!this.browserState.linkResults?.length) return `<div class="mkcm-empty">${escapeHtml(this.browserState.message)}</div>`;
-    return this.browserState.linkResults.map((link, index) => {
-      const isWorldSource = link.sourceScope === "world";
-      const pack = isWorldSource ? null : resolvePack(link.packId);
-      const folderPath = isWorldSource ? (link.folderName ?? "") : (pack && link.folderId ? getFolderPathForBrowser(pack, link.folderId) : "");
-      const assignedActor = link.actorName ? `${link.actorName}${link.actorType ? ` (${link.actorType})` : ""}` : "None - standalone item";
-      const sourceKind = link.actorName ? (isWorldSource ? "World actor item" : "Embedded item") : (isWorldSource ? "World item" : "Compendium item");
-      const sourceGroupLabel = isWorldSource ? "Source" : "Pack";
-      const folderLabel = isWorldSource ? "World Folder" : "Pack Folder";
-      const openTitle = link.actorName ? "Open assigned actor" : "Open source item";
-      return `<div class="mkcm-result-row mkcm-broken-link-row" data-source-scope="${escapeHtml(link.sourceScope ?? "compendium")}" data-pack-id="${escapeHtml(link.packId)}" data-entry-id="${escapeHtml(link.documentId)}" data-document-name="${escapeHtml(link.documentName)}" data-link-index="${index}">
-        <div class="mkcm-result-image"><img class="mkcm-result-img" src="${escapeHtml(link.sourceImg)}" alt="" /></div>
-        <div class="mkcm-result-main">
-          <div class="mkcm-broken-link-header"><div class="mkcm-broken-link-title"><i class="fas fa-unlink"></i> ${escapeHtml(link.itemName ?? link.sourceName)}</div><div class="mkcm-broken-link-badges"><span class="mkcm-broken-link-badge">${escapeHtml(link.itemType ?? link.sourceType ?? "Item")}</span><span class="mkcm-broken-link-badge">${escapeHtml(sourceKind)}</span></div></div>
-          <div class="mkcm-broken-link-target"><span>${link.resolutionUnverified ? "Unverified target" : "Missing target"}</span><code title="${escapeHtml(link.normalizedUuid)}">${escapeHtml(link.normalizedUuid)}</code></div>
-          <div class="mkcm-broken-link-details">
-            <div><span>Assigned Actor</span><strong title="${escapeHtml(link.actorUuid ?? "")}">${escapeHtml(assignedActor)}</strong></div>
-            <div><span>${sourceGroupLabel}</span><strong>${escapeHtml(link.packTitle)}</strong></div>
-            <div><span>${folderLabel}</span><strong>${escapeHtml(folderPath || "No folder")}</strong></div>
-            <div><span>Field</span><code title="${escapeHtml(link.pathLabel)}">${escapeHtml(link.pathLabel)}</code></div>
-            <div><span>Source UUID</span><code title="${escapeHtml(link.sourceUuid)}">${escapeHtml(link.sourceUuid)}</code></div>
-            <div><span>Reason</span><strong>${escapeHtml(link.reason ?? "Target document was not found.")}</strong></div>
-          </div>
-        </div><div class="mkcm-row-tools"><button type="button" data-action="open-source" title="${escapeHtml(openTitle)}"><i class="fas fa-eye"></i></button></div>
-      </div>`;
-    }).join("");
-  }
-
-  buildHtml() {
-    const canUseIconResults = !(this.browserState.linkAuditActive && this.canManageCompendiums);
-    const resultsListClass = this.browserState.resultsView === "icons" && canUseIconResults ? " mkcm-results-icons" : "";
-    return `<div class="mkcm-browser">${this.buildFiltersHtml()}<div class="mkcm-browser-body">
-      <aside class="mkcm-browser-sidebar"><section><h3>Compendium Packs</h3><div class="mkcm-pack-list">${this.buildPackListHtml()}</div></section></aside>
-      <main class="mkcm-browser-results"><div class="mkcm-results-header"><div class="mkcm-results-heading"><strong>${this.browserState.linkAuditActive && this.canManageCompendiums ? "Link Audit" : "Results"}</strong><span class="mkcm-results-status">${escapeHtml(this.browserState.message)}</span></div>
-        ${canUseIconResults ? `<label class="mkcm-results-view" title="Choose how search results are displayed"><i class="fas fa-table-cells-large" aria-hidden="true"></i><span>View</span><select name="resultsView" aria-label="Results display"><option value="list" ${this.browserState.resultsView === "list" ? "selected" : ""}>List</option><option value="icons" ${this.browserState.resultsView === "icons" ? "selected" : ""}>Icons</option></select></label>` : ""}
-      </div><div class="mkcm-results-list${resultsListClass}">${this.buildResultsHtml()}</div></main>
-    </div></div>`;
-  }
-
-  async runSingleBrowserAction(actionKey, button, callback) {
-    if (this._busyActions.has(actionKey)) return null;
-    this._busyActions.add(actionKey);
-    const previousDisabled = button?.disabled ?? false;
-    if (button) button.disabled = true;
-    try { return await callback(); }
-    finally {
-      this._busyActions.delete(actionKey);
-      if (button) button.disabled = previousDisabled;
-    }
-  }
-
-  async openResultDocument(packIdOrPack, entryId) {
-    const pack = resolvePack(packIdOrPack);
-    if (!pack || !entryId) return;
-    try { (await pack.getDocument(entryId))?.sheet?.render?.(true); }
-    catch (err) { error("Failed to open compendium browser entry.", err); }
-  }
-
-  async openBrokenLinkSource(link) {
-    if (!link) return;
-    if (link.sourceScope === "world") {
-      const document = link.actorId ? game.actors?.get?.(link.actorId) : game.items?.get?.(link.documentId);
-      if (!document) { warn("Broken link source document was not found."); return; }
-      document.sheet?.render?.(true);
-      return;
-    }
-    await this.openResultDocument(link.packId, link.documentId);
+  openRow({ packId, entryId }) {
+    return this.openResultDocument(packId, entryId);
   }
 
   activateBrowserListeners(root) {
     if (!root) return;
-    this._listenerController?.abort();
-    this._listenerController = new AbortController();
-    const listenerOptions = { signal: this._listenerController.signal };
+    const listenerOptions = super.activateBrowserListeners(root);
     this.restoreSidebarScroll(root, listenerOptions);
 
     root.querySelector('[data-action="search"]')?.addEventListener("click", async event => {
       event.preventDefault(); readBrowserStateFromForm(root, this.browserState); await this.runSearch();
-    }, listenerOptions);
-
-    if (this.canManageCompendiums) root.querySelector('[data-action="check-links"]')?.addEventListener("click", async event => {
-      event.preventDefault(); readBrowserStateFromForm(root, this.browserState); await this.runBrokenLinkCheck();
     }, listenerOptions);
 
     root.querySelector('[name="query"]')?.addEventListener("keydown", async event => {
@@ -518,7 +299,7 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
     for (const select of root.querySelectorAll("select")) select.addEventListener("change", async () => {
       if (select.name === "resultsView") {
         this.browserState.resultsView = select.value === "icons" ? "icons" : "list";
-        this.render(true);
+        root.querySelector(".mkcm-results-list")?.classList.toggle("mkcm-results-icons", this.browserState.resultsView === "icons");
         return;
       }
       readBrowserStateFromForm(root, this.browserState);
@@ -530,86 +311,92 @@ export class MkCompendiumBrowser extends FoundryApplicationV2 {
       await this.runSearch();
     }, listenerOptions);
 
-    root.addEventListener("click", async event => {
-      const button = event.target?.closest?.("button[data-action]");
-      if (!button) return;
-      const action = button.dataset.action;
-      if (["search", "check-links"].includes(action)) return;
-      event.preventDefault(); event.stopPropagation();
-      const packRow = button.closest("[data-pack-id]");
-      const resultRow = button.closest(".mkcm-result-row");
-      const folderRow = button.closest("[data-folder-id]");
-      const packId = resultRow?.dataset?.packId ?? packRow?.dataset?.packId ?? this.browserState.packId;
-      const pack = resolvePack(packId);
-      const folderId = folderRow?.dataset?.folderId ?? this.browserState.folderId;
-
-      switch (action) {
-        case "select-pack":
-          this.captureSidebarScroll(root); this.browserState.packId = packId ?? ""; this.browserState.folderId = ""; await this.runSearch(); return;
-        case "select-folder":
-          this.captureSidebarScroll(root); this.browserState.packId = packId ?? this.browserState.packId ?? ""; this.browserState.folderId = folderId ?? ""; await this.runSearch(); return;
-        case "view-pack":
-          if (!pack) return;
-          try { pack.render?.({ force: true }); } catch (err) { error("Failed to open compendium browser pack.", err); }
-          return;
-        case "open-source":
-          if (resultRow?.dataset?.linkIndex != null) {
-            const linkIndex = Number.parseInt(resultRow.dataset.linkIndex ?? "", 10);
-            await this.openBrokenLinkSource(Number.isInteger(linkIndex) ? this.browserState.linkResults?.[linkIndex] : null);
-          } else await this.openResultDocument(pack, resultRow?.dataset?.entryId);
-          return;
-        case "export-pack":
-          return this.runSingleBrowserAction(`export-pack:${packId ?? ""}`, button, async () => {
-            if (pack && await confirmExportAction({ title: "Export Compendium Pack", message: `Export "${getPackTitle(pack)}" to JSON?` })) return exportPackToJson(pack);
-            return null;
-          });
-        case "import-pack":
-          return this.runSingleBrowserAction(`import-pack:${packId ?? ""}`, button, async () => openImportDialog(pack));
-      }
-    }, listenerOptions);
-
-    root.addEventListener("dblclick", async event => {
-      const row = event.target?.closest?.(".mkcm-result-row");
-      if (!row) return;
-      event.preventDefault(); event.stopPropagation();
-      if (row.dataset.linkIndex != null) {
-        const linkIndex = Number.parseInt(row.dataset.linkIndex ?? "", 10);
-        await this.openBrokenLinkSource(Number.isInteger(linkIndex) ? this.browserState.linkResults?.[linkIndex] : null);
-        return;
-      }
-      const pack = resolvePack(row.dataset.packId);
-      if (pack && row.dataset.entryId) await this.openResultDocument(pack, row.dataset.entryId);
-    }, listenerOptions);
-
     root.addEventListener("dragstart", event => {
       const row = event.target?.closest?.('.mkcm-result-row[draggable="true"]');
       if (!row) return;
       const pack = resolvePack(row.dataset.packId);
       const entryId = row.dataset.entryId;
-      if (!pack || !entryId) return;
+      if (!isBrowsablePack(pack) || !entryId) return;
       event.dataTransfer?.setData("text/plain", JSON.stringify({ type: pack.documentName ?? row.dataset.documentName ?? "Document", uuid: `Compendium.${pack.collection}.${entryId}` }));
     }, listenerOptions);
+  }
+
+  async handleAction(action, button, root) {
+    const packRow = button.closest("[data-pack-id]");
+    const resultRow = button.closest(".mkcm-result-row");
+    const folderRow = button.closest("[data-folder-id]");
+    const packId = resultRow?.dataset?.packId ?? packRow?.dataset?.packId ?? this.browserState.packId;
+    const pack = resolvePack(packId);
+    const folderId = folderRow?.dataset?.folderId ?? this.browserState.folderId;
+
+    switch (action) {
+      case "select-pack":
+        this.captureSidebarScroll(root); this.browserState.packId = packId ?? ""; this.browserState.folderId = ""; await this.runSearch(); return;
+      case "select-folder":
+        this.captureSidebarScroll(root); this.browserState.packId = packId ?? this.browserState.packId ?? ""; this.browserState.folderId = folderId ?? ""; await this.runSearch(); return;
+      case "view-pack":
+        if (!isBrowsablePack(pack)) return;
+        try { pack.render?.({ force: true }); } catch (err) { error(t("Notifications.OpenPackFailed"), err); }
+        return;
+      case "open-source":
+        return this.openRow(resultRow?.dataset ?? {});
+      case "manage":
+        if (!this.canManageCompendiums) return;
+        return this.runSingleBrowserAction(action, button, () => openManagement(this.browserState));
+      case "compare-pack":
+        if (!this.canManageCompendiums || !pack) return;
+        return this.runSingleBrowserAction(`compare-pack:${packId}`, button, () => openComparisonDialog(pack));
+      case "export-folder":
+      case "import-folder": {
+        if (!this.canManageCompendiums || !folderRow?.dataset.folderId || !folderRow.dataset.packId) return;
+        const folder = resolveFolderInPack(pack, folderId);
+        if (!folder) return warn(t("Notifications.CompendiumFolderNotFound"));
+        return this.runSingleBrowserAction(`${action}:${packId}:${folderId}`, button, async () => {
+          if (action === "import-folder") return openImportDialog(pack, { targetFolderId: folderId });
+          if (!await confirmExportAction({
+            title: t("Browser.ExportCompendiumFolder"),
+            message: t("Export.ConfirmFolder", { folder: getFolderName(folder), pack: getPackTitle(pack) })
+          })) return null;
+          return exportPackFolderToJson(pack, folderId);
+        });
+      }
+      case "export-pack":
+        if (!this.canManageCompendiums) return;
+        return this.runSingleBrowserAction(`export-pack:${packId ?? ""}`, button, async () => {
+          if (pack && await confirmExportAction({ title: t("Browser.ExportCompendiumPack"), message: t("Export.ConfirmPack", { pack: getPackTitle(pack) }) })) return exportPackToJson(pack);
+          return null;
+        });
+      case "import-pack":
+        return this.runSingleBrowserAction(`import-pack:${packId ?? ""}`, button, async () => openImportDialog(pack));
+    }
   }
 }
 
 let mkCompendiumBrowserApp = null;
 
+export function queueCompendiumBrowserRefresh(pack) {
+  mkCompendiumBrowserApp?.packChanged(pack);
+  refreshManagement(pack);
+}
+
 export async function refreshCompendiumBrowserAfterImport(pack) {
-  if (!mkCompendiumBrowserApp) return;
   try {
-    await mkCompendiumBrowserApp.refreshAfterPackImport(pack);
+    await Promise.all([
+      refreshManagement(pack, { immediate: true }),
+      mkCompendiumBrowserApp?.refreshAfterPackImport(pack)
+    ]);
   } catch (err) {
-    error("Failed to refresh MK Compendium Browser after import.", err);
+    error(t("Notifications.RefreshAfterImportFailed"), err);
   }
 }
 
 function renderBrowserApplication(app) {
   try {
     const result = app.render({ force: true });
-    if (result?.catch) result.catch(err => error("Failed to render MK Compendium Browser.", err));
+    if (result?.catch) result.catch(err => error(t("Notifications.RenderFailed"), err));
     return result;
   } catch (err) {
-    error("Failed to render MK Compendium Browser.", err);
+    error(t("Notifications.RenderFailed"), err);
     return null;
   }
 }
@@ -620,7 +407,8 @@ export function openCompendiumBrowser(options = {}) {
     packId: options.packId ?? mkCompendiumBrowserApp.browserState.packId,
     folderId: options.folderId ?? mkCompendiumBrowserApp.browserState.folderId
   });
-  renderBrowserApplication(mkCompendiumBrowserApp);
+  if (mkCompendiumBrowserApp._refreshPending) mkCompendiumBrowserApp.refreshChangedPacks({ opening: true });
+  else renderBrowserApplication(mkCompendiumBrowserApp);
   return mkCompendiumBrowserApp;
 }
 

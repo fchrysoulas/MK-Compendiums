@@ -1,22 +1,26 @@
+import { escapeHtml, t } from "./i18n.js";
 import { MODULE_ID, getModuleVersion, DEFAULT_BATCH_SIZE, DEFAULT_INDEX_CONCURRENCY } from './constants.js';
+import { normalizeSearchScope } from './browser-search.js';
 import { findCompendiumReferences } from './compendium-references.js';
+
+export { escapeHtml };
 
 export function log(...args) {
   console.log(`${MODULE_ID} v${getModuleVersion()} |`, ...args);
 }
 
 export function notifyInfo(message) {
-  ui.notifications?.info(message);
+  ui.notifications?.info(escapeHtml(message));
   console.log(`${MODULE_ID} v${getModuleVersion()} | ${message}`);
 }
 
 export function warn(message) {
-  ui.notifications?.warn(message);
+  ui.notifications?.warn(escapeHtml(message));
   console.warn(`${MODULE_ID} v${getModuleVersion()} | ${message}`);
 }
 
 export function error(message, err) {
-  ui.notifications?.error(message);
+  ui.notifications?.error(escapeHtml(message));
   console.error(`${MODULE_ID} v${getModuleVersion()} | ${message}`, err);
 }
 
@@ -219,7 +223,7 @@ export function resolveFolderInPack(pack, folderIdOrFolder) {
 }
 
 export function getFolderName(folder) {
-  return folder?.name ?? folder?.label ?? folder?.title ?? documentIdOf(folder) ?? "Folder";
+  return folder?.name ?? folder?.label ?? folder?.title ?? documentIdOf(folder) ?? t("Common.Folder");
 }
 
 export function getFolderColor(folder) {
@@ -480,7 +484,7 @@ export function normalizeImportPayload(jsonTextOrPayload) {
   const payload = typeof jsonTextOrPayload === "string" ? JSON.parse(jsonTextOrPayload) : jsonTextOrPayload;
   const entries = extractEntriesFromPayload(payload);
   const folders = extractFoldersFromPayload(payload);
-  if (!Array.isArray(entries)) throw new Error("Import file does not contain a valid entries array.");
+  if (!Array.isArray(entries)) throw new Error(t("Validation.InvalidEntries"));
   return {
     schema: Array.isArray(payload) ? "raw-array" : payload?.schema ?? "unknown",
     exportScope: Array.isArray(payload) ? "raw-array" : payload?.exportScope ?? null,
@@ -494,7 +498,7 @@ export function normalizeImportPayload(jsonTextOrPayload) {
 export function normalizeDirectoryImportPayload(jsonTextOrPayload) {
   const payload = typeof jsonTextOrPayload === "string" ? JSON.parse(jsonTextOrPayload) : jsonTextOrPayload;
   const packs = extractPackBlocksFromPayload(payload);
-  if (!Array.isArray(packs) || !packs.length) throw new Error("Import file does not contain a valid packs array.");
+  if (!Array.isArray(packs) || !packs.length) throw new Error(t("Validation.InvalidPacks"));
   return {
     schema: payload?.schema ?? "unknown",
     exportScope: payload?.exportScope ?? null,
@@ -512,6 +516,20 @@ export async function getPackIndexIds(pack) {
 
 export function getPackFolderIds(pack) {
   return new Set(collectionValues(pack.folders).map(folder => folder?._id ?? folder?.id).filter(Boolean));
+}
+
+export function verifyIds(expected, actual, label, { allowGenerated = false } = {}) {
+  const ids = new Set(actual);
+  const required = allowGenerated ? expected.filter(id => id != null) : expected;
+  if (ids.size !== actual.length || ids.size !== expected.length || actual.some(id => !id)
+    || required.some(id => !id || !ids.has(id)) || new Set(required).size !== required.length) {
+    throw new Error(t("Validation.IdMismatch", { label, expected: expected.length, actual: actual.length }));
+  }
+}
+
+export async function verifyPackContents(pack, documentIds, folderIds) {
+  verifyIds(documentIds, [...await getPackIndexIds(pack)], t("Import.PackDocuments"));
+  verifyIds(folderIds, [...getPackFolderIds(pack)], t("Import.PackFolders"));
 }
 
 export async function runBatched(items, worker, batchSize = DEFAULT_BATCH_SIZE) {
@@ -546,7 +564,7 @@ export async function runWithConcurrency(items, worker, concurrency = DEFAULT_IN
 // and never silently unlock a pack through this helper.
 export async function ensurePackWritable(pack) {
   if (!pack?.locked) return true;
-  warn(`The compendium "${pack.title}" is locked. Unlock it before importing.`);
+  warn(t("Notifications.PackLocked", { pack: pack.title }));
   return false;
 }
 
@@ -631,7 +649,7 @@ export function getDirectoryFolderDataFromElement(element) {
     name: htmlElement?.querySelector?.(":scope > .folder-header .folder-name, :scope > header .folder-name, .folder-header .folder-name, .folder-name")?.textContent?.trim()
       ?? htmlElement?.dataset?.folderName
       ?? folderId
-      ?? "Compendium Folder"
+      ?? t("Common.CompendiumFolder")
   };
 }
 
@@ -645,16 +663,21 @@ export function findTargetPackForExportBlock(packExport, availablePackIds) {
   const exportedId = exportedPack.id ?? exportedPack.collection ?? null;
   if (exportedId && availablePackIds.includes(exportedId)) return resolvePack(exportedId);
 
-  const exportedDocumentName = exportedPack.documentName ?? null;
+  const exportedDocumentName = exportedPack.documentName ?? exportedPack.type ?? null;
   const exportedName = getPackMatchKey(exportedPack.name);
   const exportedLabel = getPackMatchKey(exportedPack.label ?? exportedPack.title);
-  return availablePacks.find(pack => {
+  const compatible = availablePacks.filter(pack => {
     const documentName = pack.documentName ?? pack.metadata?.type ?? null;
-    if (exportedDocumentName && documentName && exportedDocumentName !== documentName) return false;
-    const packName = getPackMatchKey(pack.metadata?.name);
-    const packLabel = getPackMatchKey(pack.metadata?.label ?? pack.title);
-    return (!!exportedName && exportedName === packName) || (!!exportedLabel && exportedLabel === packLabel);
-  }) ?? null;
+    return !exportedDocumentName || !documentName || exportedDocumentName === documentName;
+  });
+  const matches = exportedName ? compatible.filter(pack => getPackMatchKey(pack.metadata?.name) === exportedName) : [];
+  if (!matches.length && exportedLabel) {
+    matches.push(...compatible.filter(pack => getPackMatchKey(pack.metadata?.label ?? pack.title) === exportedLabel));
+  }
+  if (matches.length > 1) {
+    throw new Error(t("Validation.AmbiguousDestination", { source: exportedId ?? exportedName, destinations: matches.map(pack => pack.collection).join(", ") }));
+  }
+  return matches[0] ?? null;
 }
 
 export function getCompendiumCollectionClass() {
@@ -676,21 +699,16 @@ export function worldPackNameExists(name) {
   });
 }
 
-export function getAvailableWorldPackName(baseName) {
+export function getAvailableWorldPackName(baseName, reserved = new Set()) {
   const cleanBase = normalizePackName(baseName);
   let name = cleanBase;
   let suffix = 2;
-  while (worldPackNameExists(name)) name = `${cleanBase}-${suffix++}`;
+  while (reserved.has(name) || worldPackNameExists(name)) name = `${cleanBase}-${suffix++}`;
   return name;
 }
 
-export function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
 export function getPackTitle(pack) {
-  return pack?.title ?? pack?.metadata?.label ?? pack?.collection ?? "Compendium";
+  return pack?.title ?? pack?.metadata?.label ?? pack?.collection ?? t("Common.Compendium");
 }
 
 export function getPackPackageName(pack) {
@@ -706,17 +724,20 @@ export function getPackDirectoryFolder(pack) {
 
 export function getPackDirectoryFolderName(pack) {
   const folder = getPackDirectoryFolder(pack);
-  return folder ? getFolderName(folder) : "No sidebar folder";
+  return folder ? getFolderName(folder) : t("Common.NoSidebarFolder");
 }
 
 export function packHasDocumentExportApi(pack) {
   return !!pack && typeof pack.getDocuments === "function";
 }
 
+export function isBrowsablePack(pack) {
+  return packHasDocumentExportApi(pack) && (game.user?.isGM === true || pack.visible === true);
+}
+
 export function getExportablePacks() {
   return collectionValues(game.packs)
-    .filter(packHasDocumentExportApi)
-    .filter(pack => game.user?.isGM === true || pack.visible === true)
+    .filter(isBrowsablePack)
     .sort((a, b) => getPackTitle(a).localeCompare(getPackTitle(b)));
 }
 
@@ -743,7 +764,7 @@ export async function getBrowserPackIndex(pack, { force = false, deep = false, o
   const index = await getRawCompendiumIndex(pack, { force, deep, onFallback });
   return index.map(entry => ({
     id: entry?._id ?? entry?.id ?? null,
-    name: entry?.name ?? "(Unnamed)",
+    name: entry?.name ?? t("Common.Unnamed"),
     img: entry?.img ?? entry?.thumb ?? entry?.thumbnail ?? "icons/svg/book.svg",
     type: entry?.type ?? pack.documentName ?? pack.metadata?.type ?? "Document",
     folder: normalizeFolderReference(entry?.folder),
@@ -805,6 +826,7 @@ export function getBrowserFolderRows(pack) {
 
 export function readBrowserStateFromForm(root, state) {
   state.query = root.querySelector('[name="query"]')?.value?.trim() ?? "";
+  state.searchScope = normalizeSearchScope(root.querySelector('[name="searchScope"]')?.value);
   state.documentName = root.querySelector('[name="documentName"]')?.value ?? "";
   state.entryType = root.querySelector('[name="entryType"]')?.value ?? "";
   state.packageName = root.querySelector('[name="packageName"]')?.value ?? "";
@@ -812,5 +834,5 @@ export function readBrowserStateFromForm(root, state) {
 }
 
 export function optionAlreadyRegistered(options, name) {
-  return options.some(option => option?.name === name);
+  return options.some(option => option?.name === name || option?.label === name);
 }

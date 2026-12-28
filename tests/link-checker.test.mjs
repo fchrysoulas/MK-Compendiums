@@ -26,6 +26,24 @@ beforeEach(() => {
   };
 });
 
+test("world audit cancellation returns null rather than a partial or clean report", async () => {
+  const controller = new AbortController();
+  game.items.set("item", { _id: "item", system: { description: MISSING_UUID } });
+  let actorReads = 0;
+  game.actors.set("actor", { toObject() { actorReads++; return { _id: "actor" }; } });
+  const counts = [];
+  const links = await findBrokenLinksInWorld({
+    signal: controller.signal,
+    onProgress({ completed, remaining }) {
+      counts.push([completed, remaining]);
+      if (completed === 1) controller.abort();
+    }
+  });
+  assert.equal(links, null);
+  assert.deepEqual(counts, [[0, 2], [1, 1]]);
+  assert.equal(actorReads, 0);
+});
+
 test("leading inline links are extracted once without treating prose as a UUID", () => {
   for (const link of [`@UUID[${MISSING_UUID}]{Broken}`, "@Compendium[world.targets.missingmissing00]{Broken}"]) {
     const text = `${link} plus prose and @UUID[${VALID_UUID}]{Valid}.`;

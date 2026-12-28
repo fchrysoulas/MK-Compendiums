@@ -1,7 +1,11 @@
 import { EXPORT_SCHEMA, MODULE_ID } from './constants.js';
 import { registerCompendiumBrowserSceneControl, registerCompendiumContextMenu } from './hooks.js';
 import { openCompendiumBrowser } from './browser.js';
+import { comparePacks } from './pack-comparison.js';
+import { registerDuplicateSettings } from "./duplicate-review.js";
+import { findDuplicateEntries } from './duplicate-finder.js';
 import {
+  backupPacks,
   exportCompendiumDirectoryFolderToJson,
   exportPackFolderToJson,
   exportPackToJson
@@ -23,6 +27,7 @@ import { log } from './utils.js';
 
 Hooks.once("init", () => {
   log("Initializing");
+  registerDuplicateSettings();
   registerCompendiumContextMenu();
   registerCompendiumBrowserSceneControl();
 
@@ -30,6 +35,9 @@ Hooks.once("init", () => {
   if (module) {
     module.api = {
       EXPORT_SCHEMA,
+      comparePacks,
+      findDuplicateEntries,
+      backupPacks,
       exportPackToJson,
       exportPackFolderToJson,
       exportCompendiumDirectoryFolderToJson,
